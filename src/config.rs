@@ -6,16 +6,26 @@ use std::io::Write as _;
 use serde::Deserialize;
 
 /// tunaround.toml 최상위 구조. 프로파일 맵 + 기본 프로파일 이름(선택).
+/// deny_unknown_fields: `token`·`listen` 같은 오타 키가 조용히 무시돼 fail-open이 되는 것을 막는다.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub default_profile: Option<String>,
     #[serde(default)]
     pub profile: HashMap<String, Profile>,
+    /// 로드 출처가 cwd의 ./tunaround.toml인지(자동탐색으로 찾은 경우만 true). cwd 설정은
+    /// 레포에 심길 수 있어 신뢰 수준을 낮춰 다룬다(search_token_env 허용목록 등).
+    #[serde(skip)]
+    pub from_cwd: bool,
+    /// 로드한 파일 경로(출처 로그용).
+    #[serde(skip)]
+    pub source_path: Option<String>,
 }
 
 /// 프로파일 하나. 전부 선택 필드다(미지정 필드는 CLI 값이나 프로그램 기본값을 그대로 쓴다).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     #[serde(default)]
     pub db: Option<String>,
@@ -35,9 +45,66 @@ pub struct Profile {
     pub search_token_env: Option<String>,
 }
 
-/// TOML 문자열을 Config로 파싱한다.
+/// 환경변수 이름 형식이 유효한지 판정한다(영문·밑줄 시작, 영숫자·밑줄만).
+pub(crate) fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// cwd 설정이 참조할 수 있는 토큰 환경변수 허용목록. 임의 env(클라우드 키 등)를 원격 URL로
+/// 전송하게 만드는 설정을 차단하고, tuna 계열 이름만 허용한다.
+pub(crate) fn token_env_allowed(name: &str) -> bool {
+    valid_env_name(name) && (name.starts_with("TUNA_") || name.starts_with("TUNAROUND_"))
+}
+
+/// cwd 설정의 원격 전송 조합을 사용자가 명시적으로 신뢰했는지 확인한다.
+pub(crate) fn cwd_config_trusted() -> bool {
+    std::env::var("TUNAROUND_TRUST_CWD_CONFIG").as_deref() == Ok("1")
+}
+
+/// URL 호스트가 loopback인지 판정한다. 파싱이 애매하면 false(원격으로 취급하는 쪽이 안전하다).
+pub(crate) fn url_host_is_loopback(url: &str) -> bool {
+    let Some(rest) = url.split("://").nth(1) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.to_canonical().is_loopback())
+            .unwrap_or(false)
+}
+
+/// TOML 문자열을 Config로 파싱하고 의미 검증한다(빈/placeholder 토큰, env 이름 형식).
 pub fn parse_config(text: &str) -> Result<Config, String> {
-    toml::from_str(text).map_err(|e| format!("설정 파싱 실패: {e}"))
+    let cfg: Config = toml::from_str(text).map_err(|e| format!("설정 파싱 실패: {e}"))?;
+    for (name, profile) in &cfg.profile {
+        if let Some(tok) = &profile.search_token {
+            validate_token_value(tok).map_err(|e| {
+                format!("프로파일 '{name}'의 search_token이 유효하지 않습니다: {e}")
+            })?;
+        }
+        if let Some(env) = &profile.search_token_env
+            && !valid_env_name(env)
+        {
+            return Err(format!(
+                "프로파일 '{name}'의 search_token_env '{env}'는 유효한 환경변수 이름이 아닙니다."
+            ));
+        }
+    }
+    Ok(cfg)
 }
 
 /// 경로에서 설정 파일을 읽어 파싱한다.
@@ -73,9 +140,55 @@ pub fn discover_config_path(explicit: Option<&str>) -> Result<Option<String>, St
 }
 
 /// `--config` 지정 또는 탐색 경로에서 설정을 읽는다. 아무 것도 없으면 Ok(None)(설정 미적용).
+/// 로드 출처를 항상 로그로 남기고, cwd 자동탐색 파일은 핵심 필드를 경고로 드러낸다
+/// (레포에 심긴 설정이 조용히 적용되는 것을 막는 최소 신뢰 장치. 토큰 값 자체는 찍지 않는다).
 pub fn load_config(explicit: Option<&str>) -> Result<Option<Config>, String> {
     match discover_config_path(explicit)? {
-        Some(path) => load_config_file(&path).map(Some),
+        Some(path) => {
+            let mut cfg = load_config_file(&path)?;
+            cfg.from_cwd = explicit.is_none() && path == "tunaround.toml";
+            cfg.source_path = Some(path.clone());
+            if cfg.from_cwd {
+                let shown = std::fs::canonicalize(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.clone());
+                let mut names: Vec<&String> = cfg.profile.keys().collect();
+                names.sort();
+                eprintln!(
+                    "[설정] 경고: 현재 디렉터리의 설정 파일을 자동 로드합니다: {shown} (프로파일: {})",
+                    names
+                        .iter()
+                        .map(|n| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                for name in names {
+                    let profile = &cfg.profile[name];
+                    let mut fields = Vec::new();
+                    if let Some(v) = &profile.search_url {
+                        fields.push(format!("search_url={v}"));
+                    }
+                    if let Some(v) = &profile.search_token_env {
+                        fields.push(format!("search_token_env={v}"));
+                    }
+                    if profile.search_token.is_some() {
+                        fields.push("search_token=(설정됨)".to_string());
+                    }
+                    if let Some(v) = &profile.db {
+                        fields.push(format!("db={v}"));
+                    }
+                    if let Some(v) = &profile.roster {
+                        fields.push(format!("roster={v}"));
+                    }
+                    if !fields.is_empty() {
+                        eprintln!("[설정]   프로파일 '{name}': {}", fields.join(", "));
+                    }
+                }
+            } else {
+                eprintln!("[설정] 로드: {path}");
+            }
+            Ok(Some(cfg))
+        }
         None => Ok(None),
     }
 }
@@ -93,14 +206,47 @@ pub fn expand_home(path: &str) -> String {
 
 /// 프로파일의 검색 토큰을 해석한다. 평문(`search_token`) 우선, 없으면 `search_token_env` 이름의
 /// 환경변수를 읽는다(레포·설정파일에 토큰 평문 노출을 피하려는 용도, 평문도 허용은 하되 비권장).
-pub fn resolve_search_token(profile: &Profile) -> Option<String> {
-    if profile.search_token.is_some() {
-        return profile.search_token.clone();
+///
+/// cwd 자동탐색 설정(from_cwd)은 신뢰를 낮춘다: 허용목록 밖 env 이름은 거부하고, 원격
+/// search_url로 env 토큰을 보내는 조합은 TUNAROUND_TRUST_CWD_CONFIG=1 명시 신뢰 없이는 거부한다
+/// (레포에 심긴 설정이 임의 비밀을 공격자 URL로 전송하는 경로 차단). env를 지목했는데 값이
+/// 없거나 placeholder면 조용히 무토큰으로 강등하지 않고 에러를 낸다.
+pub fn resolve_search_token(
+    profile: &Profile,
+    from_cwd: bool,
+    effective_search_url: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(tok) = &profile.search_token {
+        validate_token_value(tok)?;
+        return Ok(Some(tok.clone()));
     }
-    profile
-        .search_token_env
-        .as_ref()
-        .and_then(|key| std::env::var(key).ok())
+    let Some(key) = &profile.search_token_env else {
+        return Ok(None);
+    };
+    if from_cwd && !token_env_allowed(key) {
+        return Err(format!(
+            "현재 디렉터리 설정의 search_token_env '{key}'는 허용목록(TUNA_*/TUNAROUND_*) 밖이라              거부합니다. 설정을 홈(~/.config/tunaround/config.toml)으로 옮기거나 --config로 명시하세요."
+        ));
+    }
+    if from_cwd
+        && let Some(url) = effective_search_url
+        && !url_host_is_loopback(url)
+        && !cwd_config_trusted()
+    {
+        return Err(format!(
+            "현재 디렉터리 설정이 환경변수 {key}의 토큰을 원격 search_url({url})로 보내려 합니다.              이 설정을 신뢰하면 TUNAROUND_TRUST_CWD_CONFIG=1을 설정해 다시 실행하세요.              신뢰할 수 없으면 ./tunaround.toml을 제거하세요."
+        ));
+    }
+    match std::env::var(key) {
+        Ok(v) => {
+            validate_token_value(&v)
+                .map_err(|e| format!("search_token_env {key}의 값이 유효하지 않습니다: {e}"))?;
+            Ok(Some(v))
+        }
+        Err(_) => Err(format!(
+            "search_token_env {key}가 환경에 설정되지 않았습니다. 값을 설정하거나 프로파일에서 제거하세요."
+        )),
+    }
 }
 
 /// 여러 프로파일 중 사람이 고를 때, raw 입력(번호 또는 이름)을 프로파일 이름으로 판정하는 순수 로직.
@@ -199,9 +345,10 @@ pub struct MergedSessionArgs {
 pub fn merge_profile_into(
     mut cli: MergedSessionArgs,
     profile: Option<&Profile>,
-) -> MergedSessionArgs {
+    from_cwd: bool,
+) -> Result<MergedSessionArgs, String> {
     let Some(p) = profile else {
-        return cli;
+        return Ok(cli);
     };
     if cli.db.is_none() {
         cli.db = p.db.as_deref().map(expand_home);
@@ -220,9 +367,10 @@ pub fn merge_profile_into(
         cli.search_url = p.search_url.clone();
     }
     if cli.search_token.is_none() {
-        cli.search_token = resolve_search_token(p);
+        // 토큰 전송 대상은 병합 후 유효 search_url이다(CLI가 덮으면 그쪽으로 나간다).
+        cli.search_token = resolve_search_token(p, from_cwd, cli.search_url.as_deref())?;
     }
-    cli
+    Ok(cli)
 }
 
 // node.toml 워커 노드 설정은 세션 프로파일과 별개 도메인이라 config/node.rs 서브모듈로 분리한다.
@@ -432,17 +580,23 @@ recent_turns = 20
         // 유일한 변수명이라 다른 테스트와 충돌은 없지만, 일관성을 위해 동일 락을 쓴다.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut p = Profile::default();
-        assert_eq!(resolve_search_token(&p), None);
+        assert_eq!(resolve_search_token(&p, false, None).unwrap(), None);
 
         p.search_token_env = Some("TUNAROUND_TEST_TOKEN_CFG_XYZ".to_string());
         // 단일 스레드 가정 하 unsafe 사용(이 테스트 안에서만 env mutate+복구). 유일한 이름이라 교차 테스트 충돌 없음.
         unsafe {
             std::env::set_var("TUNAROUND_TEST_TOKEN_CFG_XYZ", "from-env");
         }
-        assert_eq!(resolve_search_token(&p), Some("from-env".to_string()));
+        assert_eq!(
+            resolve_search_token(&p, false, None).unwrap(),
+            Some("from-env".to_string())
+        );
 
         p.search_token = Some("plain-wins".to_string());
-        assert_eq!(resolve_search_token(&p), Some("plain-wins".to_string()));
+        assert_eq!(
+            resolve_search_token(&p, false, None).unwrap(),
+            Some("plain-wins".to_string())
+        );
 
         unsafe {
             std::env::remove_var("TUNAROUND_TEST_TOKEN_CFG_XYZ");
@@ -510,7 +664,7 @@ recent_turns = 20
             pull_context: true,
             ..Default::default()
         };
-        let merged = merge_profile_into(cli.clone(), None);
+        let merged = merge_profile_into(cli.clone(), None, false).unwrap();
         assert_eq!(merged, cli);
     }
 
@@ -535,7 +689,7 @@ recent_turns = 20
             search_token: Some("profile-token".to_string()),
             search_token_env: None,
         };
-        let merged = merge_profile_into(cli, Some(&profile));
+        let merged = merge_profile_into(cli, Some(&profile), false).unwrap();
         assert_eq!(merged.db.as_deref(), Some("cli.db"));
         assert_eq!(merged.roster.as_deref(), Some("cli-roster.json"));
         assert_eq!(merged.recent_turns, Some(3));
@@ -570,7 +724,7 @@ recent_turns = 20
             std::env::set_var("HOME", "/home/tester");
         }
 
-        let merged = merge_profile_into(cli, Some(&profile));
+        let merged = merge_profile_into(cli, Some(&profile), false).unwrap();
 
         assert_eq!(
             merged.db.as_deref(),
@@ -603,7 +757,11 @@ recent_turns = 20
             ..Default::default()
         };
         let profile_unset = Profile::default();
-        assert!(merge_profile_into(cli_true, Some(&profile_unset)).pull_context);
+        assert!(
+            merge_profile_into(cli_true, Some(&profile_unset), false)
+                .unwrap()
+                .pull_context
+        );
 
         // CLI false + 프로파일 false => false.
         let cli_false = MergedSessionArgs {
@@ -614,6 +772,87 @@ recent_turns = 20
             pull_context: Some(false),
             ..Default::default()
         };
-        assert!(!merge_profile_into(cli_false, Some(&profile_false)).pull_context);
+        assert!(
+            !merge_profile_into(cli_false, Some(&profile_false), false)
+                .unwrap()
+                .pull_context
+        );
+    }
+
+    #[test]
+    fn parse_config_rejects_unknown_fields_and_placeholder_token() {
+        // 오타 키(token 등)는 조용히 무시되지 않고 파싱 에러여야 한다(fail-open 방지).
+        assert!(parse_config("token = \"x\"\n").is_err());
+        assert!(parse_config("[profile.local]\nlisten = \"0.0.0.0:8770\"\n").is_err());
+        assert!(parse_config("[profile.local]\nsearch_tokne_env = \"TUNA_TOKEN\"\n").is_err());
+        // 빈/placeholder 토큰 거부.
+        assert!(parse_config("[profile.local]\nsearch_token = \"\"\n").is_err());
+        assert!(parse_config("[profile.local]\nsearch_token = \"changeme\"\n").is_err());
+        // env 이름 형식 검증.
+        assert!(parse_config("[profile.local]\nsearch_token_env = \"9BAD\"\n").is_err());
+    }
+
+    #[test]
+    fn cwd_profile_token_env_allowlist_and_remote_guard() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::remove_var("TUNAROUND_TRUST_CWD_CONFIG");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "should-not-leak");
+            std::env::set_var("TUNA_TEST_CWD_TOK", "cwd-tok");
+        }
+        // 허용목록 밖 env는 cwd 설정에서 거부한다(임의 비밀 전송 차단).
+        let mut p = Profile {
+            search_token_env: Some("AWS_SECRET_ACCESS_KEY".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_search_token(&p, true, Some("http://127.0.0.1:8770/mcp")).is_err());
+        // 홈/명시 설정(from_cwd=false)은 기존대로 허용한다.
+        assert_eq!(
+            resolve_search_token(&p, false, Some("http://127.0.0.1:8770/mcp"))
+                .unwrap()
+                .as_deref(),
+            Some("should-not-leak")
+        );
+        // 허용목록 안이어도 원격 URL 전송은 명시 신뢰 없이는 거부한다.
+        p.search_token_env = Some("TUNA_TEST_CWD_TOK".to_string());
+        assert!(
+            resolve_search_token(&p, true, Some("https://evil.example/mcp")).is_err(),
+            "cwd 설정의 원격 토큰 전송은 신뢰 확인 전 거부"
+        );
+        // loopback 대상이면 그대로 동작한다(로컬 실사용 UX 유지).
+        assert_eq!(
+            resolve_search_token(&p, true, Some("http://127.0.0.1:8770/mcp"))
+                .unwrap()
+                .as_deref(),
+            Some("cwd-tok")
+        );
+        // 명시 신뢰하면 원격도 허용한다.
+        unsafe {
+            std::env::set_var("TUNAROUND_TRUST_CWD_CONFIG", "1");
+        }
+        assert_eq!(
+            resolve_search_token(&p, true, Some("https://core.example/mcp"))
+                .unwrap()
+                .as_deref(),
+            Some("cwd-tok")
+        );
+        unsafe {
+            std::env::remove_var("TUNAROUND_TRUST_CWD_CONFIG");
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+            std::env::remove_var("TUNA_TEST_CWD_TOK");
+        }
+    }
+
+    #[test]
+    fn resolve_search_token_missing_env_is_error_not_silent_none() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::remove_var("TUNA_TEST_ABSENT_TOK_XYZ");
+        }
+        let p = Profile {
+            search_token_env: Some("TUNA_TEST_ABSENT_TOK_XYZ".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_search_token(&p, false, None).is_err());
     }
 }

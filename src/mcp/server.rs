@@ -2,41 +2,6 @@
 
 use super::*;
 
-/// 비-loopback 바인드에 토큰이 없으면 경고 메시지를 만든다(순수 함수, 단위테스트 대상). soft
-/// enforcement 방침: 하드 거부가 아니라 기동 시 눈에 띄게 경고만 한다(프론티어 모델 지시준수 신뢰와
-/// 최소놀람 원칙). loopback이거나 토큰이 있으면 None을 반환하고, 주소 파싱이 애매해 호스트를 확정
-/// 못하면 오탐 방지를 위해 경고를 생략한다.
-#[cfg(feature = "serve")]
-fn warn_if_insecure_bind(addr: &str, has_token: bool) -> Option<String> {
-    if has_token {
-        return None;
-    }
-    // 와일드카드 표기는 파싱 없이 바로 비-loopback으로 취급한다(0.0.0.0/::/[::] 프리픽스).
-    let is_non_loopback =
-        if addr.starts_with("0.0.0.0") || addr.starts_with("::") || addr.starts_with("[::]") {
-            true
-        } else {
-            // "host:port" 또는 "[ipv6]:port"에서 host만 뽑아 IpAddr로 파싱한다.
-            let host = if let Some(rest) = addr.strip_prefix('[') {
-                rest.split(']').next().unwrap_or("")
-            } else {
-                addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr)
-            };
-            match host.parse::<std::net::IpAddr>() {
-                Ok(ip) => !ip.is_loopback(),
-                // 파싱 불가(포트 없는 호스트명 등)는 애매하니 경고 생략(오탐 방지).
-                Err(_) => false,
-            }
-        };
-    if is_non_loopback {
-        Some(format!(
-            "[serve] 경고: 비-loopback({addr})에 토큰 없이 바인드 - /mcp·/a2a·대시보드 쓰기가 무인증으로 원격 노출됩니다. TUNA_BROKER_TOKEN 또는 --token 설정을 권장합니다."
-        ))
-    } else {
-        None
-    }
-}
-
 /// HTTP MCP 서버를 기동한다. serve 피처 전용.
 #[cfg(feature = "serve")]
 pub async fn start_http_mcp_server(
@@ -48,6 +13,7 @@ pub async fn start_http_mcp_server(
     token: Option<String>,
     a2a_store: Arc<std::sync::Mutex<crate::store::sqlite::SqliteStore>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    validate_serve_security(addr, token.as_deref())?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     serve_http_mcp_on_listener(
         listener, retriever, reader, writer, roster, token, a2a_store,
@@ -82,10 +48,13 @@ pub async fn serve_http_mcp_on_listener(
 
     // A2A Agent Card는 bind 주소에서 파생되는 정적 값이라 router 조립 전에 먼저 만든다.
     let bound_addr = listener.local_addr()?;
-    // 비-loopback 바인드 + 무토큰 = 무인증 원격 노출 가능성을 기동 시 가시화한다(soft enforcement,
-    // 하드 거부 아님 - 보안 하드닝 확정 방침).
-    if let Some(warning) = warn_if_insecure_bind(&bound_addr.to_string(), token.is_some()) {
-        eprintln!("{warning}");
+    // 비-loopback 무토큰은 하드 거부한다(무인증 원격 노출은 경고로 끝낼 수 없다). 토큰이 있어도
+    // 평문 HTTP + 단일 공유 토큰이라 신뢰할 수 있는 LAN 전제를 기동 로그에 명시한다.
+    validate_serve_security(&bound_addr.to_string(), token.as_deref())?;
+    if !bound_addr.ip().to_canonical().is_loopback() {
+        eprintln!(
+            "[serve] 경고: 비-loopback({bound_addr}) 바인드입니다. 인증은 평문 HTTP 위 단일 공유              토큰뿐이라, 신뢰할 수 있는 LAN에서만 운용하세요."
+        );
     }
     let a2a_url = core_a2a_url(&bound_addr.to_string());
     let agent_card = crate::a2a_server::build_agent_card(&a2a_url);
@@ -139,6 +108,34 @@ pub async fn serve_http_mcp_on_listener(
             }
         });
     }
+    // lease 만료 주기 sweep: poll/list 호출이 없어도 죽은 워커의 task가 회수·격리되게 한다
+    // (기존에는 poll 의존이라 아무도 조회하지 않으면 만료 task가 무기한 working으로 남았다).
+    // 주기 60초는 워커 heartbeat 틱과 같고 lease(30분)보다 훨씬 촘촘하다. 전이 이벤트는
+    // expire_stale_claims가 emit하므로 SSE 구독자도 즉시 본다.
+    {
+        let a2a = a2a_store.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let a2a2 = a2a.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let store = a2a2.lock().unwrap_or_else(|e| e.into_inner());
+                    store.expire_stale_claims()
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(n)) if n > 0 => {
+                        eprintln!("[lease-sweep] 만료 lease {n}건 회수/격리");
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => eprintln!("[lease-sweep] sweep 실패(무시): {e}"),
+                    Err(e) => eprintln!("[lease-sweep] sweep 태스크 실패(무시): {e}"),
+                }
+            }
+        });
+    }
     let a2a_router = crate::a2a_server::build_router(a2a_store, agent_card);
 
     let retriever2 = retriever.clone();
@@ -169,7 +166,7 @@ pub async fn serve_http_mcp_on_listener(
                 Ok(s)
             },
             Default::default(), // Arc::new(LocalSessionManager::default())
-            // 원격 에이전트 접속을 위해 호스트 제한을 해제하고 bearer 토큰으로 인증한다.
+            // rmcp 자체 호스트 제한은 해제하고, 아래 axum Host/Origin 가드가 전 라우트에 일괄 적용된다.
             StreamableHttpServerConfig::default().disable_allowed_hosts(),
         );
 
@@ -205,10 +202,31 @@ pub async fn serve_http_mcp_on_listener(
         merged
     };
 
-    // 대시보드 라우트(무인증 outer, read-only). events/roster API는 serve 피처에 항상 존재한다
-    // (SPA 유무 무관, 다른 클라이언트도 쓴다). SPA 정적 에셋은 dashboard 피처에서만 임베드 서빙하고,
-    // 피처가 없으면 /dashboard는 안내 페이지다. write(goal 폼)는 SPA가 /a2a bearer로 게이트한다.
-    let mut dashboard = Router::new()
+    // 대시보드 라우트 조립. 설계 선택: 토큰이 설정되면 데이터 라우트(events·roster·health·
+    // presence-timeline·search)와 goal을 인증 게이트 안에 넣는다. 브라우저는 /dashboard/login으로
+    // HttpOnly 쿠키를 받아 쓰고(EventSource가 헤더를 못 붙이는 제약 해소), 비브라우저는 Bearer를
+    // 쓴다. SPA 정적 자산과 login만 무인증으로 열어 로그인 화면 자체는 뜨게 한다. 토큰 미설정 시
+    // 게이트는 열리지만, 그 경우 validate_serve_security가 loopback 바인드만 허용한다.
+    // human/turn-ping·deregister는 훅 계약(loopback 신뢰 + 원격 Bearer)을 유지해 게이트 밖에 둔다.
+    let dash_auth_token: Arc<Option<String>> = dash_token.clone();
+    let dash_auth = {
+        let tok = dash_auth_token.clone();
+        middleware::from_fn(move |request: Request, next: Next| {
+            let tok = tok.clone();
+            async move {
+                if dashboard_authorized(request.headers(), &tok) {
+                    next.run(request).await
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        "대시보드 데이터는 토큰 인증이 필요합니다(Bearer 헤더 또는 /dashboard/login 쿠키).",
+                    )
+                        .into_response()
+                }
+            }
+        })
+    };
+    let dashboard_data = Router::new()
         .route("/dashboard/events", get(dashboard_events_handler))
         .route("/dashboard/roster", get(dashboard_roster_handler))
         .route("/dashboard/health", get(dashboard_health_handler))
@@ -219,6 +237,12 @@ pub async fn serve_http_mcp_on_listener(
         .route(
             "/dashboard/goal",
             axum::routing::post(dashboard_goal_handler),
+        )
+        .layer(dash_auth.clone());
+    let mut dashboard = Router::new()
+        .route(
+            "/dashboard/login",
+            axum::routing::post(dashboard_login_handler),
         )
         .route(
             "/dashboard/human-ping",
@@ -231,7 +255,8 @@ pub async fn serve_http_mcp_on_listener(
         .route(
             "/dashboard/deregister",
             axum::routing::post(dashboard_deregister_handler),
-        );
+        )
+        .merge(dashboard_data);
     #[cfg(feature = "dashboard")]
     {
         // Vite base=/dashboard/라 에셋은 /dashboard/assets/*로 나가 events/roster와 경로 미충돌.
@@ -245,15 +270,29 @@ pub async fn serve_http_mcp_on_listener(
         dashboard = dashboard.route("/dashboard", get(dashboard_fallback_page));
     }
     // /dashboard/search는 store가 아니라 retriever를 state로 쓰므로 별도 서브라우터로 만들어 merge한다
-    // (with_state 후 Router<()>가 되어 서로 다른 state의 라우터도 합쳐진다).
+    // (with_state 후 Router<()>가 되어 서로 다른 state의 라우터도 합쳐진다). 인증 게이트는 동일 적용.
     let search_router = Router::new()
         .route("/dashboard/search", get(dashboard_search_handler))
+        .layer(dash_auth)
         .with_state(retriever_for_search);
+    // Host/Origin 가드는 전 라우트(/mcp·/a2a·대시보드) 최외곽에 건다(DNS 리바인딩·cross-site 차단).
+    let host_origin_guard = middleware::from_fn(|request: Request, next: Next| async move {
+        if host_origin_allowed(request.headers()) {
+            next.run(request).await
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                "허용되지 않은 Host/Origin입니다. IP 또는 localhost로 접속하세요.",
+            )
+                .into_response()
+        }
+    });
     let app = dashboard
         .with_state(a2a_store_for_dash)
         .layer(axum::Extension(dash_token))
         .merge(authed)
-        .merge(search_router);
+        .merge(search_router)
+        .layer(host_origin_guard);
 
     #[cfg(feature = "dashboard")]
     eprintln!("[serve-mcp] HTTP MCP 서버 기동: {bound_addr} (대시보드 SPA: /dashboard)");
@@ -279,11 +318,14 @@ const TERMINAL_RETAIN_DAYS: u32 = 30;
 // 라우터 조립·테스트(`use super::*`)의 기존 경로가 그대로 해석된다.
 mod assets;
 mod feed;
+mod guard;
 mod read_api;
 mod write_api;
 
 use assets::*;
 use feed::*;
+pub use guard::validate_serve_security;
+use guard::*;
 use read_api::*;
 use write_api::*;
 

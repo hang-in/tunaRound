@@ -16,7 +16,9 @@ use crate::store::agents::AgentEntry;
 // v9: agent_human_input(총감독 ★ 신호 영속, 브로커 재기동마다 증발하던 것 해소. v2-45 P4).
 // v10: tasks.indexed_at(종결 task를 mesh 기억(messages/FTS)에 색인했는지 스탬프. v2-45 P6a).
 // v11: presence_events(세션 등장·소멸 + human_input 이력, read-only 타임라인. v2-50).
-const CURRENT_SCHEMA_VERSION: u32 = 11;
+// v12: tasks.claim_generation(lease fencing token. claim마다 증가해 같은 claimed_by로
+// 재claim된 뒤 되살아난 이전 실행의 complete/fail/extend를 구분한다. DB 내부용 컬럼).
+const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 // config 테이블 생성 SQL.
 const CREATE_CONFIG: &str = "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT);";
@@ -106,7 +108,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     claimed_by        TEXT,
     runner            TEXT,
     attempt_count     INTEGER NOT NULL DEFAULT 0,
-    indexed_at        TEXT
+    indexed_at        TEXT,
+    claim_generation  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_to_agent_state ON tasks(to_agent, state);
 ";
@@ -179,6 +182,7 @@ mod messages;
 mod registry;
 mod tasks;
 
+pub use messages::SaveSessionOutcome;
 pub use tasks::ReplayLimit;
 
 impl SqliteStore {
@@ -350,6 +354,15 @@ impl SqliteStore {
                     .execute("ALTER TABLE tasks ADD COLUMN indexed_at TEXT", [])
                     .map_err(|e| format!("sqlite: {e}"))?;
             }
+            // v12: lease fencing token(claim마다 증가). 기존 행은 0에서 시작해 다음 claim이 1을 발급한다.
+            if !self.column_exists("tasks", "claim_generation") {
+                self.conn
+                    .execute(
+                        "ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )
+                    .map_err(|e| format!("sqlite: {e}"))?;
+            }
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO config(key, value) VALUES('schema_version', ?1)",
@@ -455,7 +468,7 @@ mod tests {
         // 마이그레이션이 기록한 schema_version도 같은 접근자로 읽힌다(테이블 공유).
         assert_eq!(
             db.get_config("schema_version").unwrap().as_deref(),
-            Some("11")
+            Some("12")
         );
     }
 
@@ -671,7 +684,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "11", "schema_version가 최신(11)으로 갱신");
+        assert_eq!(ver, "12", "schema_version가 최신(12)으로 갱신");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -733,7 +746,57 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "11", "schema_version가 최신(11)으로 갱신");
+        assert_eq!(ver, "12", "schema_version가 최신(12)으로 갱신");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_v11_to_v12_adds_claim_generation_and_preserves_tasks() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("tuna_mig_v11v12.db");
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_str().unwrap();
+        // v11 스키마 수동 구성: tasks에 claim_generation 없음 + schema_version=11 + working task 1건.
+        {
+            let conn = rusqlite::Connection::open(p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE tasks(task_id TEXT PRIMARY KEY, context_id TEXT, from_agent TEXT NOT NULL, \
+                     to_agent TEXT NOT NULL, state TEXT NOT NULL, message_json TEXT, artifacts_json TEXT, \
+                     history_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+                     claimed_at TEXT, lease_expires_at TEXT, claimed_by TEXT, runner TEXT, \
+                     attempt_count INTEGER NOT NULL DEFAULT 0, indexed_at TEXT);
+                 INSERT INTO tasks(task_id,from_agent,to_agent,state,created_at,updated_at,claimed_by,attempt_count) \
+                     VALUES('t1','win','mac','working','2026-07-11 09:00:00','2026-07-11 09:01:00','worker-a',1);
+                 INSERT INTO config(key,value) VALUES('schema_version','11');",
+            )
+            .unwrap();
+        }
+        let db = SqliteStore::open(p).unwrap();
+        assert!(
+            db.column_exists("tasks", "claim_generation"),
+            "마이그레이션이 claim_generation 추가"
+        );
+        // 기존 행 보존 + generation 기본값 0(다음 claim이 1 발급).
+        let (state, generation): (String, i64) = db
+            .conn
+            .query_row(
+                "SELECT state, claim_generation FROM tasks WHERE task_id='t1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "working", "기존 tasks 행 보존");
+        assert_eq!(generation, 0, "기존 행 generation은 기본값 0");
+        let ver: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM config WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "12", "schema_version가 최신(12)으로 갱신");
         let _ = std::fs::remove_file(&path);
     }
 

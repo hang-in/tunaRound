@@ -1,7 +1,7 @@
 // opencode run --format json 엔진 러너(JSONL text/step_finish 파싱).
 
 use super::exec::{ExecSpec, run_with_watchdog};
-use super::{RunError, RunInput, RunOutput, Runner};
+use super::{RunError, RunInput, RunMode, RunOutput, Runner};
 use std::time::Duration;
 
 /// `opencode run --format json` JSONL에서 (본문, 토큰)을 추출한다.
@@ -52,14 +52,19 @@ pub(crate) fn parse_opencode_stream(stdout: &str) -> RunOutput {
 /// 메시지는 positional arg로 전달(stdin 없음).
 /// 잔여(리뷰 #18): Windows npm 셰임(.cmd) + 개행 포함 프롬프트는 spawn 실패 가능. claude와 달리
 /// stdin 지원 미검증이라 argv 유지. opencode stdin 지원 확인되면 claude와 동형으로 stdin 전환 검토.
-/// RunMode는 현재 무시 - opencode의 ReadOnly 강제 플래그 불명확(1차 모드무관).
+/// opencode에는 검증된 read-only 강제 플래그가 없어 ReadOnly 모드는 run()에서 거부한다
+/// (모드를 무시하고 쓰기/셸이 가능한 채로 read-only 레인에 태우지 않는다).
 pub(crate) fn build_opencode_args(input: &RunInput, model: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
     if let Some(m) = model {
         args.push("--model".into());
         args.push(m.to_string());
     }
-    args.push(input.prompt.clone());
+    args.push(format!(
+        "{}{}",
+        super::write_guard_prefix(input.mode),
+        input.prompt
+    ));
     args
 }
 
@@ -106,14 +111,23 @@ impl Default for OpencodeRunner {
 
 impl Runner for OpencodeRunner {
     fn run(&self, input: &RunInput) -> Result<RunOutput, RunError> {
+        // read-only 강제 수단이 없는 러너를 read-only 레인에 태우면 이름과 실제 권한이
+        // 어긋난다. 조용히 실행하지 않고 명확한 에러로 거부한다(write 레인에서만 사용 가능).
+        if input.mode == RunMode::ReadOnly {
+            return Err(RunError::Agent(
+                "opencode 러너는 read-only 모드를 강제할 수 없어 거부합니다. write 레인에서 사용하거나 다른 러너를 선택하세요."
+                    .to_string(),
+            ));
+        }
         let spec = ExecSpec {
             bin: self.bin.clone(),
             args: build_opencode_args(input, self.model.as_deref()),
             cwd: input.project_path.clone(),
             stdin: None,
             idle_timeout: self.idle_timeout,
+            cancel: input.cancel.clone(),
             label: "opencode".to_string(),
-            env: Vec::new(),
+            ..Default::default()
         };
         let stdout = run_with_watchdog(&spec)?;
         let out = parse_opencode_stream(&stdout);
@@ -179,13 +193,29 @@ mod tests {
     }
 
     #[test]
+    fn readonly_mode_is_rejected_before_spawn() {
+        // 존재하지 않는 bin이어도 spawn 에러가 아니라 read-only 거부 에러여야 한다
+        // (거부가 spawn보다 먼저라는 순서 고정).
+        let r = OpencodeRunner::with_bin("tuna-nonexistent-opencode-bin");
+        let input = RunInput {
+            prompt: "x".into(),
+            mode: RunMode::ReadOnly,
+            ..Default::default()
+        };
+        match r.run(&input) {
+            Err(RunError::Agent(msg)) => assert!(msg.contains("read-only"), "{msg}"),
+            other => panic!("read-only 거부(Agent)여야 함: {other:?}"),
+        }
+    }
+
+    #[test]
     fn runner_propagates_timeout_via_helper() {
         // watchdog idle 타임아웃 실경로 커버(형제 러너와 동형): 무출력 sleep 바이너리 → Timeout.
         let bin = fake_sleep_bin("tuna_fake_sleep_opencode");
         let r = OpencodeRunner::with_bin(&bin).with_idle_timeout(Duration::from_millis(150));
         let input = RunInput {
             prompt: "x".into(),
-            mode: RunMode::ReadOnly,
+            mode: RunMode::Write,
             ..Default::default()
         };
         assert!(matches!(r.run(&input), Err(RunError::Timeout(_))));

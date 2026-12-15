@@ -52,7 +52,9 @@ impl TunaSearchServer {
         }
     }
 
-    #[tool(description = "task에 착수했음을 표시한다(submitted/input_required -> working).")]
+    #[tool(
+        description = "task에 착수했음을 표시한다(submitted/input_required -> working). 응답의 claim_generation을 complete_task/fail_task/extend_task_lease에 그대로 포함하면 재claim 뒤 이전 실행의 보고와 구분된다."
+    )]
     pub(crate) async fn claim_task(
         &self,
         Parameters(p): Parameters<ClaimTaskParams>,
@@ -96,9 +98,10 @@ impl TunaSearchServer {
         let task_id = p.task_id;
         let result = p.result;
         let agent = p.agent;
+        let generation = p.claim_generation;
         let outcome = tokio::task::spawn_blocking(move || {
             let store = store.lock().unwrap_or_else(|e| e.into_inner());
-            let text = complete_task_text(&store, &task_id, &result, agent.as_deref())?;
+            let text = complete_task_text(&store, &task_id, &result, agent.as_deref(), generation)?;
             // v2-45 P6a: 종결 성공 후 색인 payload를 같은 락 안에서 구성(요청=history[0], 결과=artifact).
             let payload = store
                 .get_task(&task_id)
@@ -146,9 +149,10 @@ impl TunaSearchServer {
         let task_id = p.task_id;
         let reason = p.reason;
         let agent = p.agent;
+        let generation = p.claim_generation;
         let outcome = tokio::task::spawn_blocking(move || {
             let store = store.lock().unwrap_or_else(|e| e.into_inner());
-            let text = fail_task_text(&store, &task_id, &reason, agent.as_deref())?;
+            let text = fail_task_text(&store, &task_id, &reason, agent.as_deref(), generation)?;
             // v2-45 P6a: 종결 성공 후 색인 payload 구성(요청=history[0], 결과=실패 사유 status_message).
             let payload = store
                 .get_task(&task_id)
@@ -194,9 +198,10 @@ impl TunaSearchServer {
         };
         let task_id = p.task_id;
         let agent = p.agent;
+        let generation = p.claim_generation;
         let outcome = tokio::task::spawn_blocking(move || {
             let store = store.lock().unwrap_or_else(|e| e.into_inner());
-            extend_lease_text(&store, &task_id, &agent)
+            extend_lease_text(&store, &task_id, &agent, generation)
         })
         .await
         .unwrap_or_else(|e| Err(format!("작업 실패: {e}")));

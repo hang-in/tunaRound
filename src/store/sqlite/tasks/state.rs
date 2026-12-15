@@ -210,18 +210,33 @@ impl SqliteStore {
         artifacts: &[Artifact],
         completer: Option<&str>,
     ) -> Result<(), String> {
+        self.try_complete_gen(task_id, artifacts, completer, None)
+    }
+
+    /// try_complete + lease fencing(v12). generation이 Some이면 claim_generation까지
+    /// 일치해야 한다: 같은 claimed_by로 재claim된 뒤 되살아난 이전 실행이 새 실행의
+    /// task를 먼저 완료시키는 것을 막는다. None이면 기존 claimed_by 가드만 적용한다.
+    pub fn try_complete_gen(
+        &self,
+        task_id: &str,
+        artifacts: &[Artifact],
+        completer: Option<&str>,
+        generation: Option<i64>,
+    ) -> Result<(), String> {
         let artifacts_json = serde_json::to_string(artifacts).map_err(|e| format!("json: {e}"))?;
         let affected = self
             .conn
             .execute(
                 "UPDATE tasks SET state=?2, artifacts_json=?3, updated_at=datetime('now') \
                  WHERE task_id=?1 AND state='working' \
-                 AND (?4 IS NULL OR claimed_by IS NULL OR claimed_by = ?4)",
+                 AND (?4 IS NULL OR claimed_by IS NULL OR claimed_by = ?4) \
+                 AND (?5 IS NULL OR claim_generation = ?5)",
                 rusqlite::params![
                     task_id,
                     TaskState::Completed.as_str(),
                     artifacts_json,
-                    completer
+                    completer,
+                    generation
                 ],
             )
             .map_err(|e| format!("sqlite: {e}"))?;
@@ -254,6 +269,18 @@ impl SqliteStore {
         status_message: Option<&Message>,
         failer: Option<&str>,
     ) -> Result<(), String> {
+        self.try_fail_gen(task_id, status_message, failer, None)
+    }
+
+    /// try_fail + lease fencing(v12). generation이 Some이면 claim_generation까지
+    /// 일치해야 한다(이전 실행의 늦은 fail이 재claim된 새 실행을 종결시키지 못하게).
+    pub fn try_fail_gen(
+        &self,
+        task_id: &str,
+        status_message: Option<&Message>,
+        failer: Option<&str>,
+        generation: Option<i64>,
+    ) -> Result<(), String> {
         let message_json = match status_message {
             Some(m) => Some(serde_json::to_string(m).map_err(|e| format!("json: {e}"))?),
             None => None,
@@ -273,8 +300,15 @@ impl SqliteStore {
                 "UPDATE tasks SET state=?2, message_json=?3, updated_at=datetime('now') \
                  WHERE task_id=?1 AND state IN ('submitted','working','input_required') \
                  AND (?4 IS NULL OR claimed_by IS NULL OR claimed_by = ?4) \
-                 AND (?4 IS NULL OR state != 'submitted')",
-                rusqlite::params![task_id, TaskState::Failed.as_str(), message_json, failer],
+                 AND (?4 IS NULL OR state != 'submitted') \
+                 AND (?5 IS NULL OR claim_generation = ?5)",
+                rusqlite::params![
+                    task_id,
+                    TaskState::Failed.as_str(),
+                    message_json,
+                    failer,
+                    generation
+                ],
             )
             .map_err(|e| format!("sqlite: {e}"))?;
         if affected != 1 {
@@ -315,9 +349,9 @@ impl SqliteStore {
     /// task(from_agent가 `debate:` 프리픽스)가 고아로 남는다. 전부 failed로 전이시킨다(사유="broker
     /// restart"). watch-results가 failed terminal을 배달하므로 이 전이가 곧 사용자 통지다(별도 결과
     /// task 없음, Phase 0 토론 합의). 멱등: 열린 debate task가 없으면 0을 반환한다.
-    /// 잔여 리스크(수용): 라운드 task가 terminal이 된 직후~다음 라운드 발행 전 수 초 창에서 재기동하면
-    /// 열린 task가 0건이라 sweep이 잡지 못하고 토론이 무통지로 끝난다(비동기 인박스 작업 전제라 수용,
-    /// 악화 시 debate-liveness 1행으로 표적 확장. v2-56 §7-1).
+    /// 토론 전체 수명 동안 유지되는 liveness 표식 task(discussion.rs)도 같은 술어에 걸리므로,
+    /// 라운드 task가 terminal이 된 직후~다음 발행 전 창에서 재기동해도 표식이 failed로 마감되어
+    /// 무통지 종료가 되지 않는다.
     pub fn fail_orphan_debate_tasks(&self) -> Result<usize, String> {
         let ids: Vec<String> = {
             let mut stmt = self

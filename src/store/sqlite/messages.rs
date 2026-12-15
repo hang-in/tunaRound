@@ -3,14 +3,48 @@
 use super::*;
 use crate::store::{StoredMessage, StoredSession};
 
+/// 가드 저장 결과. Conflict는 DB 전사가 기대 상태와 달라 기존 전사를 보존하고 저장을 건너뛴 경우다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveSessionOutcome {
+    Saved,
+    Conflict,
+}
+
 impl SqliteStore {
     /// 세션을 저장(upsert)한다. 기존 메시지/FTS를 전량 교체하고 fts_tok로 선-형태소화한다.
+    /// 호출자가 DB 현재 상태를 권위로 확인한 경우(reindex·core seed)에만 쓰는 무가드 전량 교체다.
+    /// 인메모리 스냅샷을 미러링하는 경로는 save_session_guarded를 써야 한다.
     pub fn save_session<F: Fn(&str) -> String>(
         &self,
         session_id: &str,
         ss: &StoredSession,
         fts_tok: F,
     ) -> Result<(), String> {
+        self.save_session_inner(session_id, ss, None, fts_tok)
+            .map(|_| ())
+    }
+
+    /// 인메모리 스냅샷 저장을 DB 현재 상태와 대조해 전량 교체로 인한 전사 유실을 막는다.
+    /// expected가 Some이면 DB가 그 상태와 정확히 같을 때만 저장한다(동시 writer 감지).
+    /// expected가 None이면(첫 저장) DB의 기존 메시지가 새 스냅샷에 동일하게 모두 포함될
+    /// 때만 저장한다. 빈 스냅샷이나 발산한 새 대화가 기존 세션을 지우는 경로를 차단한다.
+    pub fn save_session_guarded<F: Fn(&str) -> String>(
+        &self,
+        session_id: &str,
+        ss: &StoredSession,
+        expected: Option<&StoredSession>,
+        fts_tok: F,
+    ) -> Result<SaveSessionOutcome, String> {
+        self.save_session_inner(session_id, ss, Some(expected), fts_tok)
+    }
+
+    fn save_session_inner<F: Fn(&str) -> String>(
+        &self,
+        session_id: &str,
+        ss: &StoredSession,
+        guard: Option<Option<&StoredSession>>,
+        fts_tok: F,
+    ) -> Result<SaveSessionOutcome, String> {
         // head는 Option<u64> -> NULL(None) 또는 정수.
         let head_val: Option<i64> = ss.head.map(|h| h as i64);
 
@@ -19,6 +53,48 @@ impl SqliteStore {
         self.conn
             .execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| format!("sqlite: {e}"))?;
+
+        // 가드 대조는 쓰기 락을 쥔 같은 트랜잭션 안에서 한다. 대조와 교체 사이에 다른
+        // writer가 끼어드는 창을 없애기 위함이다. 충돌이면 아무것도 쓰지 않고 되돌린다.
+        if let Some(expected) = guard {
+            let existing = match self.load_session(session_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            };
+            // 메시지 순서는 DB 로드(msg_id 순)와 스냅샷 내부 순서가 다를 수 있어
+            // id 기준 맵으로 대조한다. 긴 세션에서도 선형 시간에 끝나게 하기 위함이기도 하다.
+            fn by_id(s: &StoredSession) -> std::collections::HashMap<u64, &StoredMessage> {
+                s.messages.iter().map(|m| (m.id, m)).collect()
+            }
+            let allowed = match expected {
+                // 마지막 저장 이후 DB가 그대로일 때만 내 스냅샷으로 전진한다.
+                Some(exp) => match &existing {
+                    Some(ex) => {
+                        ex.head == exp.head
+                            && ex.messages.len() == exp.messages.len()
+                            && by_id(ex) == by_id(exp)
+                    }
+                    None => false,
+                },
+                // 첫 저장: 기존 메시지가 새 스냅샷에 동일하게 모두 들어 있을 때만 허용한다.
+                None => match &existing {
+                    None => true,
+                    Some(ex) => {
+                        let new_by_id = by_id(ss);
+                        ex.messages
+                            .iter()
+                            .all(|old| new_by_id.get(&old.id) == Some(&old))
+                    }
+                },
+            };
+            if !allowed {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Ok(SaveSessionOutcome::Conflict);
+            }
+        }
 
         let result = (|| -> Result<(), String> {
             // (1) sessions upsert.
@@ -35,7 +111,8 @@ impl SqliteStore {
             // 기억해 msg_id뿐 아니라 내용까지 일치할 때만 보존한다: 같은 --db·같은 session_id로 완전히
             // 새 대화(REPL 기본 sid='default')를 시작하면 msg_id만으로는 옛 대화의 타임스탬프를
             // 상속해버려 recency 랭킹이 왜곡된다.
-            let mut prev_created: std::collections::HashMap<i64, (String, String)> =
+            // created_at이 NULL인 기존 행도 내용 대조(변경 감지)에는 필요하므로 전부 기억한다.
+            let mut prev_created: std::collections::HashMap<i64, (Option<String>, String)> =
                 std::collections::HashMap::new();
             {
                 let mut stmt = self
@@ -53,9 +130,7 @@ impl SqliteStore {
                     .map_err(|e| format!("sqlite: {e}"))?;
                 for row in rows {
                     let (mid, ca, content) = row.map_err(|e| format!("sqlite: {e}"))?;
-                    if let Some(ca) = ca {
-                        prev_created.insert(mid, (ca, content));
-                    }
+                    prev_created.insert(mid, (ca, content));
                 }
             }
 
@@ -68,15 +143,23 @@ impl SqliteStore {
                 .map_err(|e| format!("sqlite: {e}"))?;
 
             // (3) 각 메시지 삽입. created_at은 보존값 우선, 없으면(신규) now.
+            // 같은 msg_id인데 content hash가 바뀐 메시지는 옛 validity·요약·벡터가 새
+            // 발언에 붙지 않도록 (4)에서 같은 트랜잭션으로 무효화한다.
+            let mut changed_ids: Vec<i64> = Vec::new();
             for msg in &ss.messages {
                 let msg_id = msg.id as i64;
                 let parent_id: Option<i64> = msg.parent_id.map(|p| p as i64);
+                if let Some((_, prev_content)) = prev_created.get(&msg_id)
+                    && content_hash(prev_content) != content_hash(&msg.content)
+                {
+                    changed_ids.push(msg_id);
+                }
                 // 보존 조건 강화: msg_id와 content가 모두 일치할 때만 옛 created_at을 쓴다. 내용이
                 // 다르면(같은 msg_id에 새 대화가 덮어씀) None -> INSERT의 COALESCE가 now로 새로 스탬프.
                 let created: Option<String> = prev_created
                     .get(&msg_id)
                     .filter(|(_, prev_content)| prev_content == &msg.content)
-                    .map(|(ca, _)| ca.clone());
+                    .and_then(|(ca, _)| ca.clone());
 
                 self.conn
                     .execute(
@@ -95,7 +178,20 @@ impl SqliteStore {
                     .map_err(|e| format!("sqlite: {e}"))?;
             }
 
-            // (4) orphan 정리. 전량 교체로 messages가 새 집합이 됐으니, 그 세션에서 새 messages에
+            // (4a) 내용 변경 무효화. 같은 msg_id에 다른 내용이 들어오면 옛 판정·요약·벡터는
+            // 옛 발언의 것이므로 지운다. 벡터는 다음 색인에서 새 내용으로 다시 만든다.
+            for msg_id in &changed_ids {
+                for table in ["message_vectors", "message_validity"] {
+                    self.conn
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE session_id=?1 AND msg_id=?2"),
+                            rusqlite::params![session_id, msg_id],
+                        )
+                        .map_err(|e| format!("sqlite: {e}"))?;
+                }
+            }
+
+            // (4b) orphan 정리. 전량 교체로 messages가 새 집합이 됐으니, 그 세션에서 새 messages에
             // 없는 msg_id의 부속 행(message_vectors·message_validity)도 같은 트랜잭션에서 삭제한다
             // (messages/FTS만 지우면 축소 저장 시 벡터·유효성 행이 orphan으로 남음).
             self.conn
@@ -117,13 +213,17 @@ impl SqliteStore {
         })();
 
         match result {
-            Ok(()) => self.conn.execute_batch("COMMIT;").map_err(|e| {
-                // COMMIT 자체가 실패하면(SQLITE_FULL/IOERR 등) SQLite가 자동 롤백을 보장하지 않아
-                // 커넥션이 열린 쓰기 트랜잭션에 갇힌다. 명시적으로 ROLLBACK을 시도해 이후 BEGIN이
-                // 막히지 않게 한다(실패해도 원 에러를 그대로 반환).
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                format!("sqlite: {e}")
-            }),
+            Ok(()) => self
+                .conn
+                .execute_batch("COMMIT;")
+                .map(|_| SaveSessionOutcome::Saved)
+                .map_err(|e| {
+                    // COMMIT 자체가 실패하면(SQLITE_FULL/IOERR 등) SQLite가 자동 롤백을 보장하지 않아
+                    // 커넥션이 열린 쓰기 트랜잭션에 갇힌다. 명시적으로 ROLLBACK을 시도해 이후 BEGIN이
+                    // 막히지 않게 한다(실패해도 원 에러를 그대로 반환).
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    format!("sqlite: {e}")
+                }),
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 Err(e)
@@ -570,6 +670,26 @@ impl SqliteStore {
 
         let result = (|| -> Result<(), String> {
             for p in &pending {
+                // 임베딩(네트워크) 도중 세션이 교체됐을 수 있다. 쓰기 락을 쥔 이
+                // 트랜잭션에서 현재 DB 내용의 hash를 다시 대조해, 옛 내용의 벡터가
+                // 새 내용에 붙지 않게 한다. 메시지가 사라진 경우도 같은 이유로 건너뛴다.
+                let current: Option<String> = match self.conn.query_row(
+                    "SELECT content FROM messages WHERE session_id=?1 AND msg_id=?2",
+                    rusqlite::params![session_id, p.msg_id],
+                    |row| row.get(0),
+                ) {
+                    Ok(c) => Some(c),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(format!("sqlite: {e}")),
+                };
+                if current.as_deref().map(content_hash).as_deref() != Some(p.content_hash.as_str())
+                {
+                    eprintln!(
+                        "[tunaRound] 벡터 색인 스킵(임베딩 중 내용 교체): session_id={session_id} msg_id={}",
+                        p.msg_id
+                    );
+                    continue;
+                }
                 self.conn
                     .execute(
                         "INSERT INTO message_vectors(session_id, msg_id, dim, content_hash, model_id, embedding) \
@@ -660,8 +780,10 @@ impl SqliteStore {
                     return None;
                 }
                 let vec: Vec<f32> = blob
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
                     .collect();
 
                 // cosine 유사도.
@@ -1465,6 +1587,139 @@ mod tests {
                 1,
                 "두 번째 색인에서 embed 추가 호출 없어야 함"
             );
+        }
+
+        #[test]
+        fn content_change_same_msg_id_invalidates_validity_and_vector() {
+            // 재현(발견 9): 같은 msg_id의 내용이 바뀌면 옛 rejected 판정·요약·벡터가
+            // 새 발언에 그대로 붙으면 안 된다. 내용 불변인 다른 메시지는 보존한다.
+            let db = SqliteStore::open_memory().unwrap();
+            db.save_session("s1", &ss(), |t| t.to_string()).unwrap();
+            let emb = CountingEmbedder {
+                dim: 8,
+                model: "model-A".into(),
+                calls: 0.into(),
+            };
+            db.index_vectors("s1", &ss(), &emb).unwrap();
+            db.set_validity("s1", 1, "rejected", None).unwrap();
+            db.set_annotation("s1", 1, Some("옛 요약"), Some("옛앵커"))
+                .unwrap();
+            db.set_validity("s1", 2, "rejected", None).unwrap();
+
+            let changed = StoredSession {
+                messages: vec![
+                    StoredMessage {
+                        id: 1,
+                        parent_id: None,
+                        speaker: "claude/proposer".into(),
+                        content: "완전히 바뀐 새 발언".into(),
+                    },
+                    ss().messages[1].clone(),
+                ],
+                head: Some(2),
+            };
+            db.save_session("s1", &changed, |t| t.to_string()).unwrap();
+
+            assert_eq!(
+                db.get_validity("s1", 1).unwrap(),
+                None,
+                "내용이 바뀐 msg_id의 옛 validity·요약은 무효화돼야 함"
+            );
+            let vec1: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM message_vectors WHERE session_id='s1' AND msg_id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vec1, 0, "내용이 바뀐 msg_id의 옛 벡터는 삭제돼야 함");
+            assert!(
+                db.get_validity("s1", 2).unwrap().is_some(),
+                "내용 불변 메시지의 validity는 보존"
+            );
+            let vec2: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM message_vectors WHERE session_id='s1' AND msg_id=2",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vec2, 1, "내용 불변 메시지의 벡터는 보존");
+        }
+
+        #[test]
+        fn index_vectors_does_not_attach_stale_vector_after_session_replaced() {
+            // 재현(발견 9): 임베딩 도중 세션이 교체되면 옛 내용의 벡터가 새 내용에
+            // 붙으면 안 된다. embedder가 호출 시점에 같은 DB의 세션을 교체해 재현한다.
+            struct SwappingEmbedder {
+                path: String,
+                swapped: std::sync::atomic::AtomicBool,
+            }
+            impl Embedder for SwappingEmbedder {
+                fn embed(&self, _text: &str) -> Result<Vec<f32>, String> {
+                    if !self.swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let other = SqliteStore::open(&self.path).unwrap();
+                        let replaced = StoredSession {
+                            messages: vec![StoredMessage {
+                                id: 1,
+                                parent_id: None,
+                                speaker: "a".into(),
+                                content: "교체된 새 내용".into(),
+                            }],
+                            head: Some(1),
+                        };
+                        other
+                            .save_session("swap", &replaced, |t| t.to_string())
+                            .unwrap();
+                    }
+                    Ok(vec![0.5_f32; 8])
+                }
+                fn dim(&self) -> usize {
+                    8
+                }
+                fn model_id(&self) -> String {
+                    "swap-model".into()
+                }
+            }
+
+            let path =
+                std::env::temp_dir().join(format!("tuna_stale_vector_{}.db", std::process::id()));
+            let p = path.to_str().unwrap().to_string();
+            let _ = std::fs::remove_file(&path);
+            let db = SqliteStore::open(&p).unwrap();
+            let old = StoredSession {
+                messages: vec![StoredMessage {
+                    id: 1,
+                    parent_id: None,
+                    speaker: "a".into(),
+                    content: "옛 내용".into(),
+                }],
+                head: Some(1),
+            };
+            db.save_session("swap", &old, |t| t.to_string()).unwrap();
+            let emb = SwappingEmbedder {
+                path: p.clone(),
+                swapped: false.into(),
+            };
+            db.index_vectors("swap", &old, &emb).unwrap();
+
+            let back = db.load_session("swap").unwrap().unwrap();
+            assert_eq!(back.messages[0].content, "교체된 새 내용");
+            let vec_count: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM message_vectors WHERE session_id='swap'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vec_count, 0, "옛 내용 벡터가 새 내용에 붙으면 안 됨");
+            drop(db);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{p}-wal"));
+            let _ = std::fs::remove_file(format!("{p}-shm"));
         }
     }
 }

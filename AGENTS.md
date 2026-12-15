@@ -8,7 +8,8 @@
 
 ## 1. 프로젝트
 
-터미널에서 사용자가 운전하는 역할 부여 2-에이전트(Claude Code·Codex) 착수 전 설계 토론 도구. Rust+tokio.
+사용자가 운전하는 세션(주로 Claude Code)을 지휘석으로 삼아 Codex·다른 머신의 에이전트에게 MCP/A2A로 작업을 위임하고 결과를 회수하는 사용자 주도 오케스트레이터. mesh 토론(라운드+사람 승인 게이트), SQLite+FTS5 한국어 검색/기억, presence 로스터, 웹 대시보드, 워커 노드, codex relay/inject 포함. Rust+tokio.
+신뢰 경계: 신뢰할 수 있는 로컬/LAN 전제, 단일 공유 토큰, 평문 HTTP. 비-loopback 바인드는 토큰 필수(fail-closed). 잔여 리스크 목록은 `docs/reference/residual-risks.md`.
 
 ## 2. 핵심 규칙
 
@@ -21,7 +22,7 @@
 ## 3. 문서 위치
 
 - `docs/index.md` — 전체 진입점
-- `docs/design/` — 설계 spec (현행 `tunaRound-v1-design_2026-06-29.md`)
+- `docs/design/`: 설계 spec (v1 설계 기록은 역사 문서이며 현행 스펙이 아님. 현행 동작은 README와 `docs/reference/`)
 - `docs/plans/` — 진행 중 plan
 - `docs/reference/` — SSOT
 

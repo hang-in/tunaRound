@@ -148,6 +148,10 @@ impl ClaudeRunner {
     }
 }
 
+/// claude가 원격 HTTP MCP bearer 토큰을 읽어올 환경변수 이름(config엔 `${이름}` 참조만,
+/// 값은 자식 env로 주입해 argv 노출을 막는다. codex 러너와 같은 이름으로 통일).
+const BEARER_TOKEN_ENV: &str = "TUNA_SEARCH_TOKEN";
+
 impl Default for ClaudeRunner {
     fn default() -> Self {
         Self::new()
@@ -155,24 +159,30 @@ impl Default for ClaudeRunner {
 }
 
 impl ClaudeRunner {
-    /// 검색 MCP 서버 config JSON을 조립한다(search_url 우선, 없으면 search_db 기반 self-exe stdio spawn).
-    /// self-exe spawn args는 `mcp-search` 서브커맨드 형태(레거시 `--mcp-search` 플래그 아님, main.rs와 계약 동기).
+    /// 검색 MCP 배선(config JSON + 자식 env)을 조립한다(search_url 우선, 없으면 search_db
+    /// 기반 self-exe stdio spawn). self-exe spawn args는 `mcp-search` 서브커맨드 형태
+    /// (레거시 `--mcp-search` 플래그 아님, main.rs와 계약 동기).
+    /// bearer 토큰은 config JSON에 실지 않는다: --mcp-config argv는 ps로 읽을 수 있어
+    /// 토큰이 노출되기 때문이다. 대신 claude의 환경변수 확장(`${VAR}`)으로 헤더를
+    /// 참조하고 실제 값은 자식 env로만 주입한다(codex bearer_token_env_var와 동형).
     /// 순수 조립이라 테스트 가능(프로세스 spawn과 분리).
-    fn build_mcp_config(&self) -> Option<String> {
+    fn build_mcp_wiring(&self) -> (Option<String>, Vec<(String, String)>) {
         if let Some(url) = &self.search_url {
+            let mut child_env: Vec<(String, String)> = Vec::new();
             let server_val = if let Some(tok) = &self.search_token {
+                child_env.push((BEARER_TOKEN_ENV.to_string(), tok.clone()));
                 serde_json::json!({
                     "type": "http",
                     "url": url,
-                    "headers": { "Authorization": format!("Bearer {tok}") }
+                    "headers": { "Authorization": format!("Bearer ${{{BEARER_TOKEN_ENV}}}") }
                 })
             } else {
                 serde_json::json!({ "type": "http", "url": url })
             };
             let v = serde_json::json!({ "mcpServers": { "tuna-search": server_val } });
-            Some(v.to_string())
+            (Some(v.to_string()), child_env)
         } else {
-            self.search_db.as_ref().map(|db| {
+            let config = self.search_db.as_ref().map(|db| {
                 let exe = std::env::current_exe()
                     .ok()
                     .and_then(|p| p.to_str().map(String::from))
@@ -195,7 +205,8 @@ impl ClaudeRunner {
                     }
                 });
                 v.to_string()
-            })
+            });
+            (config, Vec::new())
         }
     }
 }
@@ -218,15 +229,17 @@ impl Runner for ClaudeRunner {
     fn run(&self, input: &RunInput) -> Result<RunOutput, RunError> {
         // search_url이 Some이면 HTTP MCP config를 생성한다(search_db보다 우선).
         // search_url이 None이고 search_db가 Some이면 기존 stdio self-exe spawn config를 사용한다.
-        let mcp_json: Option<String> = self.build_mcp_config();
+        let (mcp_json, child_env) = self.build_mcp_wiring();
         let spec = ExecSpec {
             bin: self.bin.clone(),
             args: build_claude_args(input, mcp_json.as_deref()),
             cwd: input.project_path.clone(),
             stdin: Some(build_claude_stdin(input)),
             idle_timeout: self.idle_timeout,
+            cancel: input.cancel.clone(),
             label: "claude".to_string(),
-            env: Vec::new(),
+            env: child_env,
+            ..Default::default()
         };
         let stdout = run_with_watchdog(&spec)?;
         parse_claude_stream(&stdout)
@@ -390,107 +403,93 @@ mod tests {
     }
 
     #[test]
-    fn with_search_url_http_config_has_type_and_url_and_auth_header() {
-        // search_url + token 설정 시 MCP config가 HTTP type·url·Authorization 헤더를 포함한다.
+    fn with_search_url_token_goes_to_env_not_argv_config() {
+        // 회귀 가드: bearer 토큰이 --mcp-config argv(JSON)에 실리면 ps로 읽힌다.
+        // config에는 ${TUNA_SEARCH_TOKEN} 참조만, 실제 값은 자식 env로만 가야 한다.
         let url = "http://127.0.0.1:8080/mcp";
         let tok = "mysecret";
         let runner = ClaudeRunner::new().with_search_url(Some(url.into()), Some(tok.into()));
-        // run()을 직접 호출하면 실제 claude가 필요하므로 내부 config 조립 로직을 재현한다.
-        let server_val = serde_json::json!({
-            "type": "http",
-            "url": url,
-            "headers": { "Authorization": format!("Bearer {tok}") }
-        });
-        let v = serde_json::json!({ "mcpServers": { "tuna-search": server_val } });
-        let json_str = v.to_string();
+        let (json, env) = runner.build_mcp_wiring();
+        let json = json.expect("search_url 설정 시 Some");
+        assert!(json.contains("\"type\":\"http\""), "type:http 없음: {json}");
+        assert!(json.contains(url), "url 없음: {json}");
         assert!(
-            json_str.contains("\"type\":\"http\"") || json_str.contains("\"type\": \"http\""),
-            "type:http 없음: {json_str}"
+            json.contains("Bearer ${TUNA_SEARCH_TOKEN}"),
+            "env 참조 헤더 없음: {json}"
         );
-        assert!(json_str.contains(url), "url 없음: {json_str}");
         assert!(
-            json_str.contains("Authorization"),
-            "Authorization 헤더 없음: {json_str}"
+            !json.contains(tok),
+            "토큰 원문이 config(argv)에 있음: {json}"
         );
-        assert!(json_str.contains(tok), "토큰 없음: {json_str}");
-        // 빌더 필드 확인.
-        assert_eq!(runner.search_url.as_deref(), Some(url));
-        assert_eq!(runner.search_token.as_deref(), Some(tok));
+        assert_eq!(
+            env,
+            vec![("TUNA_SEARCH_TOKEN".to_string(), tok.to_string())],
+            "토큰은 자식 env로만 주입"
+        );
+        // argv 전체에도 토큰이 없어야 한다.
+        let input = RunInput {
+            prompt: "q".into(),
+            mode: RunMode::ReadOnly,
+            ..Default::default()
+        };
+        let args = build_claude_args(&input, Some(&json));
+        assert!(
+            !args.iter().any(|a| a.contains(tok)),
+            "토큰이 argv에 있음: {args:?}"
+        );
     }
 
     #[test]
-    fn with_search_url_no_token_omits_headers() {
-        // token None이면 headers 필드를 생략한다.
+    fn with_search_url_no_token_omits_headers_and_env() {
         let url = "http://127.0.0.1:8080/mcp";
         let runner = ClaudeRunner::new().with_search_url(Some(url.into()), None);
-        let server_val = serde_json::json!({ "type": "http", "url": url });
-        let v = serde_json::json!({ "mcpServers": { "tuna-search": server_val } });
-        let json_str = v.to_string();
+        let (json, env) = runner.build_mcp_wiring();
+        let json = json.expect("search_url 설정 시 Some");
         assert!(
-            !json_str.contains("Authorization"),
-            "headers가 있으면 안 됨: {json_str}"
+            !json.contains("Authorization"),
+            "headers가 있으면 안 됨: {json}"
         );
-        assert!(runner.search_token.is_none(), "token은 None이어야 함");
+        assert!(env.is_empty(), "토큰 없으면 env 주입도 없음");
     }
 
     #[test]
     fn search_url_takes_priority_over_search_db() {
-        // search_url과 search_db 둘 다 설정 시 url이 우선(HTTP config 생성, stdio 경로 무시).
         let url = "http://127.0.0.1:9090/mcp";
         let runner = ClaudeRunner::new()
             .with_search_db(Some("/tmp/fallback.db".into()))
             .with_search_url(Some(url.into()), None);
-        // search_url이 있으면 mcp_json은 HTTP config여야 한다(command 없음).
-        // 필드만으로 우선순위를 확인한다.
-        assert!(runner.search_url.is_some(), "search_url이 Some이어야 함");
+        let (json, _) = runner.build_mcp_wiring();
+        let json = json.expect("search_url 설정 시 Some");
+        assert!(json.contains(url), "url 우선: {json}");
         assert!(
-            runner.search_db.is_some(),
-            "search_db도 Some으로 남아 있어야 함"
-        );
-        // 직접 조립: search_url이 Some이면 HTTP branch 진입(command/args 없음).
-        let v =
-            serde_json::json!({ "mcpServers": { "tuna-search": { "type": "http", "url": url } } });
-        let json_str = v.to_string();
-        assert!(
-            !json_str.contains("command"),
-            "url 우선 시 command가 없어야 함: {json_str}"
+            !json.contains("command"),
+            "url 우선 시 command가 없어야 함: {json}"
         );
     }
 
     #[test]
     fn search_db_only_produces_stdio_config() {
-        // search_url 없이 search_db만 설정 시 stdio config(command/args)가 생성된다.
         let runner = ClaudeRunner::new().with_search_db(Some("/tmp/x.db".into()));
-        assert!(runner.search_url.is_none(), "search_url은 None이어야 함");
-        assert!(runner.search_db.is_some(), "search_db가 Some이어야 함");
-        // stdio config 재현.
-        let db = "/tmp/x.db".to_string();
-        let exe = "tunaround".to_string();
-        let v = serde_json::json!({
-            "mcpServers": {
-                "tuna-search": {
-                    "command": exe,
-                    "args": ["mcp-search", "--db", db]
-                }
-            }
-        });
-        let json_str = v.to_string();
+        let (json, env) = runner.build_mcp_wiring();
+        let json = json.expect("search_db 설정 시 Some");
         assert!(
-            json_str.contains("command"),
-            "stdio config에 command 없음: {json_str}"
+            json.contains("command"),
+            "stdio config에 command 없음: {json}"
         );
         assert!(
-            !json_str.contains("\"type\":\"http\""),
+            !json.contains("\"type\":\"http\""),
             "stdio config에 type:http 있으면 안 됨"
         );
+        assert!(env.is_empty());
     }
 
     #[test]
-    fn build_mcp_config_with_search_db_uses_mcp_search_subcommand_form() {
-        // ⚠ 회귀 가드: main.rs가 --mcp-search 플래그에서 `mcp-search` 서브커맨드로 바뀌었으므로,
+    fn build_mcp_wiring_with_search_db_uses_mcp_search_subcommand_form() {
+        // 회귀 가드: main.rs가 --mcp-search 플래그에서 `mcp-search` 서브커맨드로 바뀌었으므로,
         // claude가 self-exe로 spawn하는 MCP config args도 서브커맨드 형태여야 한다(레거시 플래그 잔존 금지).
         let runner = ClaudeRunner::new().with_search_db(Some("/tmp/x.db".into()));
-        let json = runner.build_mcp_config().expect("search_db 설정 시 Some");
+        let (json, _) = runner.build_mcp_wiring();
+        let json = json.expect("search_db 설정 시 Some");
         assert!(
             json.contains("\"mcp-search\""),
             "mcp-search 서브커맨드 형태 없음: {json}"
@@ -503,45 +502,25 @@ mod tests {
 
     #[test]
     fn runner_with_search_session_includes_session_id_in_mcp_config() {
-        // with_search_session(Some(..)) 설정 시 MCP config args에 --session-id가 포함된다.
         let runner = ClaudeRunner::new()
             .with_search_db(Some("/tmp/test.db".into()))
             .with_search_session(Some("my-session-42".into()));
-        // run()을 직접 호출하면 실제 claude가 필요하므로, MCP json 조립 경로만 내부 검증한다.
-        // mcp_json 생성 로직을 직접 재현해 args를 확인한다.
-        let db = "/tmp/test.db".to_string();
-        let exe = "tunaround".to_string();
-        let sid = "my-session-42".to_string();
-        let mut mcp_args = vec![
-            serde_json::Value::String("mcp-search".into()),
-            serde_json::Value::String("--db".into()),
-            serde_json::Value::String(db),
-        ];
-        mcp_args.push(serde_json::Value::String("--session-id".into()));
-        mcp_args.push(serde_json::Value::String(sid));
-        let v = serde_json::json!({
-            "mcpServers": { "tuna-search": { "command": exe, "args": mcp_args } }
-        });
-        let json_str = v.to_string();
+        let (json, _) = runner.build_mcp_wiring();
+        let json = json.expect("search_db 설정 시 Some");
         assert!(
-            json_str.contains("--session-id"),
-            "--session-id가 MCP config에 없음: {json_str}"
+            json.contains("--session-id"),
+            "--session-id가 MCP config에 없음: {json}"
         );
         assert!(
-            json_str.contains("my-session-42"),
-            "세션 id가 MCP config에 없음: {json_str}"
+            json.contains("my-session-42"),
+            "세션 id가 MCP config에 없음: {json}"
         );
-        // with_search_session(Some(..)) 호출 시 빌더가 세션 id를 실제로 저장했는지 확인한다.
-        assert_eq!(
-            runner.search_session.as_deref(),
-            Some("my-session-42"),
-            "with_search_session 호출 시 search_session에 값이 저장돼야 함"
-        );
-        // search_session 미설정 시 None(위 --session-id 경로가 타지 않음).
+        // search_session 미설정 시 --session-id가 붙지 않는다.
         let runner_no_session = ClaudeRunner::new().with_search_db(Some("/tmp/test.db".into()));
+        let (json2, _) = runner_no_session.build_mcp_wiring();
         assert!(
-            runner_no_session.search_session.is_none(),
-            "with_search_session 미호출 시 None이어야 함"
+            !json2.expect("Some").contains("--session-id"),
+            "세션 미설정인데 --session-id가 있음"
         );
     }
 

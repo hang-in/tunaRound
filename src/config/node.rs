@@ -3,7 +3,10 @@
 use serde::Deserialize;
 
 // 경로 확장·후보 선택은 부모 모듈(config)의 공유 유틸을 재사용한다(자식 모듈은 부모의 private 항목 접근 가능).
-use super::{expand_home, first_existing};
+use super::{
+    cwd_config_trusted, expand_home, first_existing, token_env_allowed, url_host_is_loopback,
+    valid_env_name,
+};
 
 fn default_node_core() -> String {
     "self".to_string()
@@ -17,6 +20,7 @@ fn default_lane_interval() -> u64 {
 
 /// node.toml 최상위. 한 머신을 A2A 워커 노드로 만드는 설정(브로커 + 자동 레인들).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// "self"(이 머신이 브로커 호스팅) 또는 코어 `/mcp` URL.
     #[serde(default = "default_node_core")]
@@ -33,10 +37,17 @@ pub struct NodeConfig {
     /// 레인들(자동=헤드리스 워커 데몬, kind="supervised"=세션 부착 감독).
     #[serde(default)]
     pub lane: Vec<Lane>,
+    /// 로드 출처가 cwd의 ./tunaround.node.toml인지(자동탐색으로 찾은 경우만 true).
+    #[serde(skip)]
+    pub from_cwd: bool,
+    /// 로드한 파일 경로(출처 로그용).
+    #[serde(skip)]
+    pub source_path: Option<String>,
 }
 
 /// 레인 하나. work 서브커맨드 옵션을 config로 투영한 것.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lane {
     /// 이 레인의 agent id(이 앞 task만 처리).
     pub agent: String,
@@ -95,6 +106,28 @@ impl Lane {
 /// 않도록 파서가 걸러낸다(스캐폴더 cli_node와 단일 소스).
 pub const TOKEN_PLACEHOLDER: &str = "여기에-실제-토큰-넣기";
 
+/// 토큰 값이 실제로 쓸 수 있는 값인지 검증한다. 빈 값·공백뿐인 값·알려진 placeholder는 거부한다.
+/// placeholder를 실토큰으로 받아들이면 누구나 아는 문자열이 인증 토큰이 되는 fail-open이 된다.
+pub fn validate_token_value(token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("토큰이 비어 있습니다. 실제 토큰 값을 설정하세요.".to_string());
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        TOKEN_PLACEHOLDER,
+        "<TOKEN>",
+        "your-token-here",
+        "changeme",
+        "change-me",
+    ];
+    if PLACEHOLDERS.iter().any(|p| trimmed.eq_ignore_ascii_case(p)) {
+        return Err(format!(
+            "토큰이 placeholder({trimmed}) 그대로입니다. 실제 비밀 토큰으로 교체하세요."
+        ));
+    }
+    Ok(())
+}
+
 /// dotenv 형식(KEY=VALUE, `#` 주석) 텍스트에서 var 값을 찾는다(순수 함수). 빈 값·placeholder는
 /// None(미설정과 동일 취급). **의미론은 같은 파일을 읽는 정본 파서(훅 .claude/hooks/tuna_arm.py·
 /// restart 스크립트)와 정렬한다**(적대 리뷰 major: 파서가 어긋나면 같은 파일에서 훅·데몬과
@@ -136,14 +169,14 @@ pub fn parse_dotenv_var(content: &str, var: &str) -> Option<String> {
     last.filter(|v| !v.is_empty() && v != TOKEN_PLACEHOLDER)
 }
 
-/// 토큰 문자열을 해석한다. "@env:NAME"이면 그 환경변수를, 아니면 평문을 그대로 쓴다. None이면 None.
-/// "@env:NAME"이 환경변수에 없으면 **~/.tunaround/config(dotenv)의 같은 이름을 폴백**으로 읽는다
-/// (v2-54 P2: init이 안내하는 "config에 토큰 채우기"만으로 node/doctor가 동작 - export 단계 불요.
-/// env가 있으면 env가 이긴다 = 명시적 셸 설정 우선). 양쪽 다 없으면, 설정하려던 토큰이 해석 안 됐다는
-/// 뜻이라 조용히 None으로 강등되지 않게 eprintln으로 경고한다(호출부가 이 None을 넘기면 브로커가
-/// 무토큰으로 뜰 수 있음 - 비-loopback 바인드 경고와 함께 가시화, 하드 거부는 하지 않는다).
-pub fn resolve_node_token(token: Option<&str>) -> Option<String> {
-    resolve_node_token_with(token, || {
+/// 토큰 문자열을 해석한다. "@env:NAME"이면 그 환경변수(없으면 ~/.tunaround/config dotenv 폴백)를,
+/// 아니면 평문을 그대로 쓴다. None이면 Ok(None)이다.
+///
+/// 해석 실패는 무인증 강등이 아니라 Err다: 설정을 지목했는데 값이 없으면 브로커가 조용히
+/// 무토큰으로 뜨는 사고가 되므로 호출부가 기동을 중단해야 한다. cwd 자동탐색 설정(from_cwd)은
+/// 허용목록(TUNA_*/TUNAROUND_*) 밖 env 참조를 거부한다(레포에 심긴 설정의 임의 비밀 전송 차단).
+pub fn resolve_node_token(token: Option<&str>, from_cwd: bool) -> Result<Option<String>, String> {
+    resolve_node_token_with(token, from_cwd, || {
         std::fs::read_to_string(crate::config::expand_home("~/.tunaround/config")).ok()
     })
 }
@@ -151,33 +184,75 @@ pub fn resolve_node_token(token: Option<&str>) -> Option<String> {
 /// resolve_node_token의 본체(config 파일 읽기를 주입받아 테스트 가능).
 fn resolve_node_token_with(
     token: Option<&str>,
+    from_cwd: bool,
     read_config: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    let raw = token?;
+) -> Result<Option<String>, String> {
+    let Some(raw) = token else {
+        return Ok(None);
+    };
     match raw.strip_prefix("@env:") {
         Some(var) => {
+            if !valid_env_name(var) {
+                return Err(format!(
+                    "token = \"@env:{var}\"의 환경변수 이름이 유효하지 않습니다."
+                ));
+            }
+            if from_cwd && !token_env_allowed(var) {
+                return Err(format!(
+                    "현재 디렉터리 node 설정의 token = \"@env:{var}\"는 허용목록(TUNA_*/TUNAROUND_*)                      밖이라 거부합니다. 설정을 홈(~/.tunaround/node.toml)으로 옮기거나 --config로 명시하세요."
+                ));
+            }
             let from_env = std::env::var(var).ok().filter(|v| !v.is_empty());
-            if from_env.is_some() {
-                return from_env;
+            let value = match from_env {
+                Some(v) => Some(v),
+                None => read_config().and_then(|c| parse_dotenv_var(&c, var)),
+            };
+            match value {
+                Some(v) => {
+                    validate_token_value(&v).map_err(|e| {
+                        format!("token = \"@env:{var}\"의 값이 유효하지 않습니다: {e}")
+                    })?;
+                    Ok(Some(v))
+                }
+                None => Err(format!(
+                    "token = \"@env:{var}\"이지만 환경변수 {var}도 ~/.tunaround/config의 {var}도                      설정되지 않았습니다. 무인증으로 강등하지 않고 기동을 중단합니다.                      둘 중 한 곳에 {var}를 설정하세요."
+                )),
             }
-            let from_file = read_config().and_then(|c| parse_dotenv_var(&c, var));
-            if from_file.is_none() {
-                eprintln!(
-                    "[node] 경고: token = \"@env:{var}\"이지만 환경변수 {var}도 ~/.tunaround/config의 {var}도 \
-                     비어있거나 설정되지 않았습니다. 브로커가 토큰 없이 기동될 수 있습니다(비-loopback \
-                     바인드면 무인증 원격 노출 위험). 둘 중 한 곳에 {var}를 설정하세요."
-                );
-            }
-            from_file
         }
-        None => Some(raw.to_string()),
+        None => {
+            validate_token_value(raw)
+                .map_err(|e| format!("node 설정의 token이 유효하지 않습니다: {e}"))?;
+            Ok(Some(raw.to_string()))
+        }
     }
 }
 
 /// NodeConfig 의미 검증. 특히 `kind` 오타를 거부한다: 알 수 없는 값이 조용히 자동 레인으로
 /// 강등되면(mode="write"와 겹칠 때) 사람 승인 게이트를 우회하므로, 모호하면 실행 대신 거부한다(fail-safe).
 fn validate_node_config(cfg: &NodeConfig) -> Result<(), String> {
+    if let Some(tok) = &cfg.token {
+        match tok.strip_prefix("@env:") {
+            Some(var) if !valid_env_name(var) => {
+                return Err(format!(
+                    "token = \"@env:{var}\"의 환경변수 이름이 유효하지 않습니다."
+                ));
+            }
+            Some(_) => {}
+            None => validate_token_value(tok)
+                .map_err(|e| format!("node 설정의 token이 유효하지 않습니다: {e}"))?,
+        }
+    }
     for l in &cfg.lane {
+        for (field, value) in [
+            ("http_api_key", &l.http_api_key),
+            ("a2a_token", &l.a2a_token),
+        ] {
+            if let Some(v) = value {
+                validate_token_value(v).map_err(|e| {
+                    format!("lane '{}'의 {field}가 유효하지 않습니다: {e}", l.agent)
+                })?;
+            }
+        }
         if let Some(k) = &l.kind
             && k != "supervised"
             && k != "auto"
@@ -216,12 +291,49 @@ pub fn discover_node_config_path(explicit: Option<&str>) -> Result<Option<String
 }
 
 /// node 설정을 읽는다. 세션 프로파일과 달리 node는 설정이 필수라, 못 찾으면 안내 에러를 반환한다.
+/// 로드 출처를 로그로 남기고, cwd 자동탐색 파일은 핵심 필드(core·listen·레인)를 경고로 드러낸다.
+/// cwd 설정이 원격 core로 env 토큰을 보내는 조합은 명시 신뢰 없이는 거부한다.
 pub fn load_node_config(explicit: Option<&str>) -> Result<NodeConfig, String> {
     match discover_node_config_path(explicit)? {
         Some(path) => {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("node 설정 읽기 실패 ({path}): {e}"))?;
-            parse_node_config(&text)
+            let mut cfg = parse_node_config(&text)?;
+            cfg.from_cwd = explicit.is_none() && path == "tunaround.node.toml";
+            cfg.source_path = Some(path.clone());
+            if cfg.from_cwd {
+                let shown = std::fs::canonicalize(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.clone());
+                eprintln!(
+                    "[node] 경고: 현재 디렉터리의 node 설정을 자동 로드합니다: {shown}                      (core={}, listen={}, 레인 {}개)",
+                    cfg.core,
+                    cfg.listen.as_deref().unwrap_or("(기본 127.0.0.1:8770)"),
+                    cfg.lane.len()
+                );
+                for l in &cfg.lane {
+                    eprintln!(
+                        "[node]   lane '{}': runner={}, mode={}, project={}",
+                        l.agent,
+                        l.runner,
+                        l.mode.as_deref().unwrap_or("read-only"),
+                        l.project.as_deref().unwrap_or("(cwd)")
+                    );
+                }
+                if cfg.core != "self"
+                    && !url_host_is_loopback(&cfg.core)
+                    && cfg.token.as_deref().is_some_and(|t| t.starts_with("@env:"))
+                    && !cwd_config_trusted()
+                {
+                    return Err(format!(
+                        "현재 디렉터리 node 설정이 환경변수 토큰을 원격 core({})로 보내려 합니다.                          이 설정을 신뢰하면 TUNAROUND_TRUST_CWD_CONFIG=1을 설정해 다시 실행하세요.                          신뢰할 수 없으면 ./tunaround.node.toml을 제거하세요.",
+                        cfg.core
+                    ));
+                }
+            } else {
+                eprintln!("[node] 설정 로드: {path}");
+            }
+            Ok(cfg)
         }
         None => Err(
             "node 설정이 없습니다. `tunaround init`으로 생성하거나 --config로 지정하세요."
@@ -308,9 +420,9 @@ kind = "supervised"
     #[test]
     fn resolve_node_token_env_plain_and_none() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(resolve_node_token(None), None);
+        assert_eq!(resolve_node_token(None, false).unwrap(), None);
         assert_eq!(
-            resolve_node_token(Some("plain-token")),
+            resolve_node_token(Some("plain-token"), false).unwrap(),
             Some("plain-token".to_string())
         );
 
@@ -318,31 +430,25 @@ kind = "supervised"
             std::env::set_var("TUNAROUND_TEST_NODE_TOK_XYZ", "from-env-node");
         }
         assert_eq!(
-            resolve_node_token(Some("@env:TUNAROUND_TEST_NODE_TOK_XYZ")),
+            resolve_node_token(Some("@env:TUNAROUND_TEST_NODE_TOK_XYZ"), false).unwrap(),
             Some("from-env-node".to_string())
         );
-        // 없는 env는 None(설정은 됐으나 값 없음).
-        assert_eq!(
-            resolve_node_token(Some("@env:TUNAROUND_TEST_NODE_TOK_ABSENT")),
-            None
-        );
+        // 없는 env는 무인증 강등이 아니라 Err(기동 중단)다.
+        assert!(resolve_node_token(Some("@env:TUNAROUND_TEST_NODE_TOK_ABSENT"), false).is_err());
         unsafe {
             std::env::remove_var("TUNAROUND_TEST_NODE_TOK_XYZ");
         }
     }
 
     #[test]
-    fn resolve_node_token_empty_env_warns_and_returns_none() {
-        // "@env:NAME"인데 env가 빈 문자열이면(설정은 됐으나 값 없음) None으로 강등되고
-        // (경고 stderr 출력, assert는 반환값만 검증) 예전처럼 Some("")을 반환하지 않는다.
+    fn resolve_node_token_empty_env_is_error() {
+        // "@env:NAME"인데 env가 빈 문자열이면(설정은 됐으나 값 없음) 무인증 강등이 아니라
+        // Err다(기동 중단). Some("")을 반환하던 옛 동작으로 돌아가지 않는다.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             std::env::set_var("TUNAROUND_TEST_NODE_TOK_EMPTY", "");
         }
-        assert_eq!(
-            resolve_node_token(Some("@env:TUNAROUND_TEST_NODE_TOK_EMPTY")),
-            None
-        );
+        assert!(resolve_node_token(Some("@env:TUNAROUND_TEST_NODE_TOK_EMPTY"), false).is_err());
         unsafe {
             std::env::remove_var("TUNAROUND_TEST_NODE_TOK_EMPTY");
         }
@@ -405,7 +511,8 @@ kind = "supervised"
         let file = Some("TUNA_TEST_FALLBACK_TOK=from-file\n".to_string());
         // env 미설정 → 파일 폴백(v2-54 P2).
         assert_eq!(
-            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), || file.clone()),
+            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), false, || file.clone())
+                .unwrap(),
             Some("from-file".to_string())
         );
         // env가 있으면 env가 이긴다(명시적 셸 설정 우선).
@@ -413,7 +520,8 @@ kind = "supervised"
             std::env::set_var("TUNA_TEST_FALLBACK_TOK", "from-env");
         }
         assert_eq!(
-            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), || file.clone()),
+            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), false, || file.clone())
+                .unwrap(),
             Some("from-env".to_string())
         );
         unsafe {
@@ -424,16 +532,16 @@ kind = "supervised"
             std::env::set_var("TUNA_TEST_FALLBACK_TOK", "");
         }
         assert_eq!(
-            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), || file.clone()),
+            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), false, || file.clone())
+                .unwrap(),
             Some("from-file".to_string())
         );
         unsafe {
             std::env::remove_var("TUNA_TEST_FALLBACK_TOK");
         }
-        // 양쪽 다 없으면 None(경고 stderr, 반환값만 검증).
-        assert_eq!(
-            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), || None),
-            None
+        // 양쪽 다 없으면 Err(기동 중단).
+        assert!(
+            resolve_node_token_with(Some("@env:TUNA_TEST_FALLBACK_TOK"), false, || None).is_err()
         );
     }
 
@@ -458,5 +566,40 @@ http_base_url = "http://localhost:11434"
             cfg.lane[1].http_api_key, None,
             "http_api_key 미지정 = None(브로커 토큰 재사용 금지)"
         );
+    }
+
+    #[test]
+    fn parse_node_config_rejects_unknown_fields_and_placeholder_tokens() {
+        // 오타 키는 조용히 무시되지 않는다(fail-open 방지).
+        assert!(parse_node_config("tokne = \"x\"\n").is_err());
+        assert!(parse_node_config("[[lane]]\nagent = \"w\"\nmod = \"write\"\n").is_err());
+        // 빈/placeholder 토큰 거부(최상위·레인 키 모두).
+        assert!(parse_node_config("token = \"\"\n").is_err());
+        assert!(parse_node_config("token = \"changeme\"\n").is_err());
+        assert!(parse_node_config("[[lane]]\nagent = \"w\"\nhttp_api_key = \"\"\n").is_err());
+        assert!(parse_node_config("[[lane]]\nagent = \"w\"\na2a_token = \"<TOKEN>\"\n").is_err());
+        // @env 참조 자체는 값 검증 대상이 아니다(해석 시점에 검증).
+        assert!(parse_node_config("token = \"@env:TUNA_BROKER_TOKEN\"\n").is_ok());
+    }
+
+    #[test]
+    fn cwd_node_token_env_allowlist() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "should-not-leak");
+        }
+        // cwd 설정의 허용목록 밖 env 참조는 거부, 홈/명시 설정은 허용한다.
+        assert!(
+            resolve_node_token_with(Some("@env:AWS_SECRET_ACCESS_KEY"), true, || None).is_err()
+        );
+        assert_eq!(
+            resolve_node_token_with(Some("@env:AWS_SECRET_ACCESS_KEY"), false, || None)
+                .unwrap()
+                .as_deref(),
+            Some("should-not-leak")
+        );
+        unsafe {
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        }
     }
 }

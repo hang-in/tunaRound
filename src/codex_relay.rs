@@ -38,12 +38,28 @@ pub const RELAY_INJECT_PREFIX: &str = "브로커 task ";
 
 /// 주입할 유저 턴 텍스트를 조립한다. relay가 이미 claim했으므로 claim 절차 지시는 없다
 /// (구 sup 핸들러 텍스트에서 "claim_task로 가져와"를 뺀 형태). 반드시 [`RELAY_INJECT_PREFIX`]로 시작한다.
-pub fn build_inject_text(task_id: &str, msg: &str) -> String {
+/// 발신자(from_agent)는 자기신고 값임을 명시해 수신 측이 출처를 판정할 재료로 삼게 하고,
+/// claim_generation이 있으면 마감 호출에 포함하도록 지시한다(lease fencing).
+pub fn build_inject_text(
+    task_id: &str,
+    from_agent: &str,
+    claim_generation: Option<i64>,
+    msg: &str,
+) -> String {
+    let sender = if from_agent.is_empty() {
+        "[발신] from_agent 미상(구 브로커 응답)".to_string()
+    } else {
+        format!("[발신] from_agent={from_agent} (자기신고 값, 검증되지 않음)")
+    };
+    let generation = match claim_generation {
+        Some(g) => format!(", claim_generation={g}"),
+        None => String::new(),
+    };
     format!(
         "{RELAY_INJECT_PREFIX}{task_id} 가 너에게 배달됐다(이미 claim됨). 아래 요청을 읽고 직접 답하라 \
          (claim/complete는 처리 절차일 뿐이니 절차를 설명하지 말고 요청에 대한 실제 답을 내라). \
-         그 답변 텍스트를 result로 complete_task(task_id={task_id})를 호출해 마감하라. \
-         처리 불가면 fail_task로 사유를 보고하라.\n\n[요청]\n{msg}"
+         그 답변 텍스트를 result로 complete_task(task_id={task_id}{generation})를 호출해 마감하라. \
+         처리 불가면 fail_task(task_id={task_id}{generation})로 사유를 보고하라.\n\n{sender}\n\n[요청]\n{msg}"
     )
 }
 
@@ -214,10 +230,14 @@ pub async fn run(opts: RelayOpts) -> Result<(), String> {
                     }
                     // 대리 claim: 재주입 방지 + claimed_by=세션 uuid(트레이스는 그 세션 소유로 남는다).
                     // 실패 = 다른 소비자가 선점(세션이 직접 claim했거나 워커) - 조용히 넘어간다.
-                    if let Err(e) = client.claim_task(&t.id, Some(&s.uuid), Some("codex")).await {
-                        eprintln!("[codex-relay] claim 실패(선점됨?) task {}: {e}", t.id);
-                        continue;
-                    }
+                    let claim_generation =
+                        match client.claim_task(&t.id, Some(&s.uuid), Some("codex")).await {
+                            Ok(resp) => crate::mcp_client::parse_claim_generation(&resp),
+                            Err(e) => {
+                                eprintln!("[codex-relay] claim 실패(선점됨?) task {}: {e}", t.id);
+                                continue;
+                            }
+                        };
                     // Monitor 관측용 이벤트 한 줄(stdout).
                     println!("RELAY {} -> {}", t.id, s.uuid);
                     use std::io::Write;
@@ -226,7 +246,7 @@ pub async fn run(opts: RelayOpts) -> Result<(), String> {
                     // #8/#62: 주입은 inject_timeout(기본 30분)까지 블록한다. 그동안 relay가 로스터에서
                     // offline(AGENT_TTL 90초)으로 빠지거나(#8) task가 lease 만료로 실행 중 requeue되지
                     // 않도록(#62), RELAY_KEEPALIVE_SECS 주기로 heartbeat + extend_lease를 곁들인다.
-                    let text = build_inject_text(&t.id, &t.msg);
+                    let text = build_inject_text(&t.id, &t.from_agent, claim_generation, &t.msg);
                     let inject = crate::codex_inject::run(
                         &opts.ws,
                         "",
@@ -251,7 +271,7 @@ pub async fn run(opts: RelayOpts) -> Result<(), String> {
                                 if let Err(e) = client.heartbeat(&self_id).await {
                                     eprintln!("[codex-relay] 주입 중 heartbeat 실패(무시): {e}");
                                 }
-                                if let Err(e) = client.extend_lease(&t.id, &s.uuid).await {
+                                if let Err(e) = client.extend_lease(&t.id, &s.uuid, claim_generation).await {
                                     eprintln!("[codex-relay] task {} lease 연장 실패: {e}", t.id);
                                 }
                             }
@@ -277,6 +297,7 @@ pub async fn run(opts: RelayOpts) -> Result<(), String> {
                                     &t.id,
                                     &format!("codex-relay 주입 실패: {e}{note}"),
                                     Some(&s.uuid),
+                                    claim_generation,
                                 )
                                 .await
                             {
@@ -325,7 +346,7 @@ mod tests {
 
     #[test]
     fn build_inject_text_contains_task_id_body_and_no_claim_step() {
-        let text = build_inject_text("abc123", "1+1은?");
+        let text = build_inject_text("abc123", "win-claude", Some(3), "1+1은?");
         assert!(text.contains("abc123"), "task id 포함: {text}");
         assert!(text.contains("1+1은?"), "본문 포함: {text}");
         assert!(text.contains("complete_task"), "마감 지시 포함: {text}");
@@ -413,7 +434,7 @@ mod tests {
     fn build_inject_text_uses_contract_prefix() {
         // §5-6 고정 계약: 주입 텍스트는 반드시 RELAY_INJECT_PREFIX로 시작한다(P5 스캐너 필터가 이걸로
         // relay 주입을 사람 입력에서 배제). 이 테스트가 깨지면 P5 필터도 함께 갱신해야 한다.
-        let text = build_inject_text("abc123", "본문");
+        let text = build_inject_text("abc123", "win-claude", None, "본문");
         assert!(
             text.starts_with(RELAY_INJECT_PREFIX),
             "prefix 계약 위반: {text}"

@@ -248,7 +248,8 @@ pub(super) async fn dashboard_deregister_handler(
 }
 
 /// POST /dashboard/goal: 로컬(loopback) 총감독이 선택한 감독들에게 목표를 던진다(대상마다 1 task).
-/// 원격(비-loopback)은 read-only 관전이라 403. 무인증이지만 loopback 신뢰라 로컬 한정 write.
+/// 원격(비-loopback)은 read-only 관전이라 403. 라우터 인증 게이트(토큰 설정 시 Bearer/쿠키)를
+/// 통과해도 loopback·커스텀 헤더 조건은 여기서 다시 검사한다(토큰 미설정 loopback 구성의 CSRF 방어).
 /// body = {"text": "...", "targets": ["uuid", ...]}. 응답 = {"created":[{taskId,toAgent}], "errors":[...]}.
 #[cfg(feature = "serve")]
 pub(super) async fn dashboard_goal_handler(
@@ -256,6 +257,7 @@ pub(super) async fn dashboard_goal_handler(
     axum::extract::State(store): axum::extract::State<
         Arc<Mutex<crate::store::sqlite::SqliteStore>>,
     >,
+    axum::Extension(dash_token): axum::Extension<Arc<Option<String>>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
@@ -270,11 +272,20 @@ pub(super) async fn dashboard_goal_handler(
         )
             .into_response();
     }
-    // local CSRF 방어: 다른 사이트가 유도한 cross-site POST 거부.
-    if is_cross_site(&headers) {
+    // local CSRF 방어: 다른 사이트가 유도한 cross-site POST와 커스텀 헤더 없는 단순 요청을 거부한다.
+    // 토큰이 설정된 코어에서는 Bearer/로그인 쿠키 인증도 요구한다(라우터 게이트와 이중 검사라
+    // 핸들러 직접 호출 경로에서도 계약이 유지된다).
+    if is_cross_site(&headers) || !has_dashboard_header(&headers) {
         return (
             axum::http::StatusCode::FORBIDDEN,
             "cross-site 요청 거부(local CSRF 방어).",
+        )
+            .into_response();
+    }
+    if !dashboard_authorized(&headers, &dash_token) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "목표 제출은 토큰 인증이 필요합니다(Bearer 헤더 또는 /dashboard/login 쿠키).",
         )
             .into_response();
     }

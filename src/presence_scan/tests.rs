@@ -525,7 +525,7 @@ fn message_is_human_input_excludes_relay_prefix() {
     assert!(message_is_human_input("현재 WSL 설정 확인 바람"));
     // relay 주입(build_inject_text prefix)은 사람 입력 아님(§5-6). 실제 출력은 선행 공백이 없다.
     assert!(!message_is_human_input(
-        &crate::codex_relay::build_inject_text("t1", "요청")
+        &crate::codex_relay::build_inject_text("t1", "win", None, "요청")
     ));
     assert!(!message_is_human_input("브로커 task abc 가 배달됐다"));
     // 선행 공백이 붙은 형태는 relay가 만들지 않으므로 사람 입력으로 남긴다(trim 안 함 = 오분류 좁힘).

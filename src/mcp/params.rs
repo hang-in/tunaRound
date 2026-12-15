@@ -68,6 +68,9 @@ pub struct CompleteTaskParams {
     /// 완료 보고하는 에이전트 id(first-completer-wins: claimed_by와 불일치하면 거부). 생략 시(하위호환)
     /// None → 가드 무력화(기존 동작).
     pub agent: Option<String>,
+    /// claim_task 응답이 발급한 lease fencing token. 주면 현재 generation과 일치할 때만
+    /// 완료된다(재claim 뒤 되살아난 이전 실행의 늦은 보고 차단). 생략 시 기존 가드만 적용.
+    pub claim_generation: Option<i64>,
 }
 
 /// fail_task 툴 파라미터.
@@ -80,6 +83,8 @@ pub struct FailTaskParams {
     /// 실패 보고하는 에이전트 id(first-completer-wins: claimed_by와 불일치하면 거부). 생략 시(하위호환)
     /// None → 가드 무력화(기존 동작).
     pub agent: Option<String>,
+    /// claim_task 응답이 발급한 lease fencing token(complete_task와 동일 계약).
+    pub claim_generation: Option<i64>,
 }
 
 /// extend_task_lease 툴 파라미터(워커가 실행 중 자기 task의 lease를 연장, v2-49 #6).
@@ -89,6 +94,8 @@ pub struct ExtendLeaseParams {
     pub task_id: String,
     /// 연장하는 에이전트 id(claimed_by와 일치해야 성공, 소유자 확인용).
     pub agent: String,
+    /// claim_task 응답이 발급한 lease fencing token(complete_task와 동일 계약).
+    pub claim_generation: Option<i64>,
 }
 
 /// cancel_task 툴 파라미터(잘못 보냈거나 더 필요 없는 열린 task를 취소, v2-49 #4).

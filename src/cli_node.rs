@@ -75,7 +75,7 @@ pub async fn connect_with_retry(
 }
 
 /// listen 주소가 loopback(127.0.0.1/localhost/[::1] 계열)인지 단순 host 문자열로 판정한다(순수
-/// 함수). mcp/server.rs::warn_if_insecure_bind와 같은 취지의 판정이지만 크레이트 경계(bin↔lib)로
+/// 함수). mcp/server.rs의 바인드 검증과 같은 취지의 판정이지만 크레이트 경계(bin↔lib)로
 /// 직접 재사용이 안 되어 단순 prefix 비교로 동등 로직을 재구현했다(P0-①, 감사문서 D절 §1).
 #[cfg(all(feature = "serve", feature = "worker"))]
 fn is_loopback_listen(addr: &str) -> bool {
@@ -201,7 +201,7 @@ pub fn run_init(args: &InitArgs) -> i32 {
         None => core.clone(),
     };
     // core=self이고 listen이 loopback이면 "로컬 무토큰" 계약을 그대로 활용한다: token 키 자체를
-    // node.toml에 넣지 않는다(resolve_node_token(None)=None, 경고 없이 조용히 무토큰 - src/config/node.rs).
+    // node.toml에 넣지 않는다(토큰 미지정은 loopback 전용 구성으로 허용된다).
     // --listen으로 비-loopback을 지정했거나 core가 원격이면 기존처럼 토큰 키를 남긴다.
     let is_local = listen.as_deref().map(is_loopback_listen).unwrap_or(false);
     if is_local {
@@ -641,7 +641,15 @@ pub fn run_doctor(cfg_path: Option<&str>) -> i32 {
         }
     };
 
-    let token = tunaround::config::resolve_node_token(cfg.token.as_deref());
+    // 토큰 해석 실패는 node 기동 중단 사유라 doctor에서도 FAIL로 표면화한다.
+    let token = match tunaround::config::resolve_node_token(cfg.token.as_deref(), cfg.from_cwd) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("FAIL token: {e}");
+            fails += 1;
+            None
+        }
+    };
     match &token {
         Some(_) => println!("OK   token: 설정됨"),
         None => println!("WARN token: 없음(코어가 토큰을 요구하면 실패)"),
@@ -671,7 +679,11 @@ pub fn run_doctor(cfg_path: Option<&str>) -> i32 {
     println!("WARN morphology: 미빌드(FTS는 fallback 토크나이저 사용)");
 
     if cfg.core == "self" {
-        let listen = cfg.listen.as_deref().unwrap_or("0.0.0.0:8770");
+        let listen = cfg.listen.as_deref().unwrap_or("127.0.0.1:8770");
+        if let Err(e) = tunaround::mcp::validate_serve_security(listen, token.as_deref()) {
+            println!("FAIL core=self: {e}");
+            fails += 1;
+        }
         match std::net::TcpListener::bind(listen) {
             Ok(l) => {
                 drop(l);

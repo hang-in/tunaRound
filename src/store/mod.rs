@@ -9,6 +9,8 @@ pub mod agents;
 pub mod sqlite;
 
 pub mod embedding;
+#[cfg(feature = "sqlite")]
+pub mod index_identity;
 pub mod indexer;
 pub mod retriever;
 

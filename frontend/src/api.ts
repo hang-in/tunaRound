@@ -1,5 +1,43 @@
 // 대시보드 브로커 API 타입과 호출 헬퍼(roster 폴, SSE 구독, goal 제출)를 모은 모듈.
 
+// 토큰이 설정된 코어에서는 대시보드 데이터가 인증 게이트 안에 있다. 브라우저는 토큰을 한 번
+// 입력해 HttpOnly 쿠키를 받는 방식(/dashboard/login)을 쓴다: EventSource(SSE)는 헤더를 붙일 수
+// 없지만 쿠키는 자동 동봉되고, JS가 토큰을 보관하지 않아도 된다. 401을 처음 만났을 때만 프롬프트를
+// 띄우고(폴링마다 반복 방지), 로그인 성공 시 새로고침해 SSE까지 쿠키로 다시 붙인다.
+let loginAttempted = false
+let loginInFlight: Promise<boolean> | null = null
+
+async function promptLogin(): Promise<boolean> {
+  if (loginAttempted) return false
+  loginAttempted = true
+  const token = window.prompt('브로커 토큰을 입력하세요. 토큰이 설정된 코어의 대시보드는 인증이 필요합니다.')
+  if (!token) return false
+  try {
+    const res = await fetch('/dashboard/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Tuna-Dashboard': '1' },
+      body: JSON.stringify({ token }),
+    })
+    if (!res.ok) return false
+  } catch {
+    return false
+  }
+  window.location.reload()
+  return true
+}
+
+// 대시보드 API 공용 fetch. 커스텀 헤더(CSRF 방어)를 붙이고, 401이면 로그인 프롬프트 후 한 번 재시도한다.
+async function dashboardFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers)
+  headers.set('X-Tuna-Dashboard', '1')
+  const res = await fetch(input, { ...init, headers })
+  if (res.status !== 401) return res
+  loginInFlight ??= promptLogin()
+  const loggedIn = await loginInFlight
+  if (!loggedIn) return res
+  return fetch(input, { ...init, headers })
+}
+
 // GET /dashboard/roster 응답 요소(등록된 관리자 전체 + online 플래그를 서버가 계산해 내려준다).
 export type Agent = {
   uuid: string
@@ -65,7 +103,7 @@ export type TaskEventMsg = {
 
 // online 관리자 목록을 가져온다. 실패는 던져서 호출부가 콘솔 로깅만 하도록 한다.
 export async function fetchRoster(signal?: AbortSignal): Promise<Agent[]> {
-  const res = await fetch('/dashboard/roster', { signal })
+  const res = await dashboardFetch('/dashboard/roster', { signal })
   if (!res.ok) {
     throw new Error('roster 조회 실패: ' + res.status)
   }
@@ -105,7 +143,7 @@ export type BrokerHealth = {
 
 // mesh 건강 요약을 가져온다. 실패는 던져서 호출부가 콘솔 로깅만 하도록 한다.
 export async function fetchHealth(signal?: AbortSignal): Promise<BrokerHealth> {
-  const res = await fetch('/dashboard/health', { signal })
+  const res = await dashboardFetch('/dashboard/health', { signal })
   if (!res.ok) {
     throw new Error('health 조회 실패: ' + res.status)
   }
@@ -118,7 +156,7 @@ export type SearchResponse = { query: string; results: SearchResult[] }
 
 // 위임 이력을 검색한다(GET /dashboard/search?q=). 실패는 던져서 호출부가 상태 표시하도록 한다.
 export async function searchHistory(q: string, signal?: AbortSignal): Promise<SearchResponse> {
-  const res = await fetch('/dashboard/search?q=' + encodeURIComponent(q), { signal })
+  const res = await dashboardFetch('/dashboard/search?q=' + encodeURIComponent(q), { signal })
   if (!res.ok) {
     throw new Error('검색 실패: ' + res.status)
   }
@@ -145,7 +183,7 @@ export async function fetchPresenceTimeline(
   limit = 100,
   signal?: AbortSignal,
 ): Promise<PresenceEvent[]> {
-  const res = await fetch('/dashboard/presence-timeline?limit=' + limit, { signal })
+  const res = await dashboardFetch('/dashboard/presence-timeline?limit=' + limit, { signal })
   if (!res.ok) {
     throw new Error('presence-timeline 조회 실패: ' + res.status)
   }
@@ -165,11 +203,11 @@ export type SendGoalOutcome =
   | { kind: 'forbidden' }
   | { kind: 'error'; message: string }
 
-// 선택한 관리자 uuid 목록에게 목표를 전달한다(loopback 무인증, 원격은 403).
+// 선택한 관리자 uuid 목록에게 목표를 전달한다(loopback 전용, 토큰 코어에서는 로그인 쿠키 인증, 원격은 403).
 export async function sendGoal(text: string, targets: string[]): Promise<SendGoalOutcome> {
   let res: Response
   try {
-    res = await fetch('/dashboard/goal', {
+    res = await dashboardFetch('/dashboard/goal', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, targets }),

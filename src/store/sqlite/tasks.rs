@@ -1092,6 +1092,83 @@ mod tests {
                 TaskState::Failed,
                 "상한 초과는 submitted가 아니라 failed로 격리"
             );
+            // 격리 사유가 status_message에 기록돼 dispatcher가 읽을 수 있어야 한다.
+            let reason = reloaded
+                .status_message
+                .as_ref()
+                .and_then(|m| m.parts.first())
+                .and_then(|p| p.text.as_deref())
+                .unwrap_or_default();
+            assert!(reason.contains("격리"), "격리 사유 기록: {reason}");
+            assert!(reason.contains("3"), "시도 횟수 명시: {reason}");
+        }
+
+        #[test]
+        fn claim_generation_fences_stale_execution_after_reclaim() {
+            // 같은 claimed_by로 재claim돼도 generation이 달라 이전 실행의
+            // complete/fail/extend가 모두 거부돼야 한다(fencing token).
+            let db = SqliteStore::open_memory().unwrap();
+            let task = Task::new("t1", None, "win", "mac", "2026-07-02 09:00:00");
+            db.create_task(&task).unwrap();
+            let gen1 = db.try_claim_gen("t1", Some("worker-a"), None).unwrap();
+            assert_eq!(gen1, 1, "첫 claim generation=1");
+            // lease 만료 -> requeue -> 같은 에이전트 id로 재claim.
+            db.test_force_lease_expired("t1");
+            assert_eq!(db.expire_stale_claims().unwrap(), 1);
+            let gen2 = db.try_claim_gen("t1", Some("worker-a"), None).unwrap();
+            assert_eq!(gen2, 2, "재claim generation 증가");
+
+            let artifacts = vec![Artifact {
+                artifact_id: "a1".into(),
+                name: None,
+                parts: vec![Part {
+                    text: Some("이전 실행 결과".into()),
+                    ..Default::default()
+                }],
+            }];
+            assert!(
+                db.try_complete_gen("t1", &artifacts, Some("worker-a"), Some(gen1))
+                    .is_err(),
+                "이전 generation complete 거부"
+            );
+            assert!(
+                db.try_fail_gen("t1", None, Some("worker-a"), Some(gen1))
+                    .is_err(),
+                "이전 generation fail 거부"
+            );
+            assert!(
+                db.extend_lease_gen("t1", "worker-a", Some(gen1)).is_err(),
+                "이전 generation extend 거부"
+            );
+            // 현재 generation은 정상 동작한다.
+            db.extend_lease_gen("t1", "worker-a", Some(gen2)).unwrap();
+            db.try_complete_gen("t1", &artifacts, Some("worker-a"), Some(gen2))
+                .unwrap();
+            assert_eq!(
+                db.get_task("t1").unwrap().unwrap().state,
+                TaskState::Completed
+            );
+        }
+
+        #[test]
+        fn expire_stale_claims_emits_status_event() {
+            // sweep 전이는 poll 없이도 SSE 구독자가 볼 수 있게 이벤트를 발행한다.
+            let db = SqliteStore::open_memory().unwrap().with_task_events();
+            let mut rx = db.task_event_sender().unwrap().subscribe();
+            let task = Task::new("t1", None, "win", "mac", "2026-07-02 09:00:00");
+            db.create_task(&task).unwrap();
+            db.try_claim("t1", Some("worker-a"), None).unwrap();
+            // claim 이벤트 소비.
+            let _ = rx.try_recv();
+            db.test_force_lease_expired("t1");
+            assert_eq!(db.expire_stale_claims().unwrap(), 1);
+            match rx.try_recv() {
+                Ok(crate::store::a2a::TaskEvent::Status(t)) => {
+                    assert_eq!(t.id, "t1");
+                    assert_eq!(t.state, TaskState::Submitted, "requeue 이벤트");
+                }
+                other => panic!("Status 이벤트여야 함: {other:?}"),
+            }
         }
 
         #[test]
