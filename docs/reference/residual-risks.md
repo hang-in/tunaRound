@@ -44,4 +44,5 @@
 ## 의존성 보류
 
 - Cargo 메이저 업데이트 5건(lindera 7, rusqlite 0.44, reqwest 0.13, rmcp 3, kiwi-rs calver)은 의도적 마이그레이션 백로그입니다. 특히 lindera와 kiwi-rs는 토크나이저 동작과 인덱스 정체성(#151)에 얽혀 별도 검증이 필요합니다.
+- 보류 중인 메이저에 걸린 RustSec advisory 3건은 `.cargo/audit.toml` 무시 목록으로 수용 중입니다. RUSTSEC-2026-0459(libsqlite3-sys 0.38.2 번들 SQLite, 패치 rusqlite 0.41+)는 신뢰할 수 없는 DB+-wal 쌍을 여는 경우에만 노출되고 로컬 도구라 자기 DB만 엽니다. RUSTSEC-2026-0457·0462(rmcp 2.2.0 OAuth/HTTP 클라이언트, 패치 rmcp 3.7+/3.9+)는 해당 피처를 켜지 않아 도달 불가입니다. 각 메이저 마이그레이션 시 무시 항목을 제거합니다.
 - release.yml의 checkout·upload-artifact·download-artifact 구버전은 cargo-dist 템플릿 소유라 수동 편집하면 plan 체크가 깨집니다. cargo-dist 버전 업 시 함께 갱신합니다.

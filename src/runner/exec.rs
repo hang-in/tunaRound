@@ -68,12 +68,19 @@ const ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// 부모 환경 목록에서 allowlist에 든 변수만 골라낸다(순수 함수, 테스트 대상).
+/// Windows 환경변수 이름은 대소문자 무구분이고 실제 표기는 Path/ComSpec/windir처럼
+/// 네이티브 케이싱이라, 정확 매칭이면 자식이 PATH를 잃는다. 대소문자 무시로 비교한다
+/// (Unix에서 소문자 path까지 허용되지만, 부모가 그 이름을 쓴 경우의 의도된 상속이다).
 fn filter_env<I>(vars: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     vars.into_iter()
-        .filter(|(k, _)| ENV_ALLOWLIST.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(k))
+        })
         .collect()
 }
 
@@ -586,6 +593,30 @@ mod tests {
         ];
         let kept: Vec<String> = filter_env(vars).into_iter().map(|(k, _)| k).collect();
         assert_eq!(kept, vec!["PATH".to_string(), "HOME".to_string()]);
+    }
+
+    #[test]
+    fn env_filter_keeps_windows_native_casing() {
+        // Windows 네이티브 표기(Path/ComSpec/windir)가 정확 매칭에서 탈락해
+        // 자식이 PATH를 잃던 회귀 방지.
+        let vars = vec![
+            ("Path".to_string(), "C:\\Windows\\System32".to_string()),
+            (
+                "ComSpec".to_string(),
+                "C:\\Windows\\System32\\cmd.exe".to_string(),
+            ),
+            ("windir".to_string(), "C:\\Windows".to_string()),
+            ("TUNA_BROKER_TOKEN".to_string(), "secret".to_string()),
+        ];
+        let kept: Vec<String> = filter_env(vars).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            kept,
+            vec![
+                "Path".to_string(),
+                "ComSpec".to_string(),
+                "windir".to_string()
+            ]
+        );
     }
 
     #[cfg(not(windows))]

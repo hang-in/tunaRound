@@ -1,0 +1,15 @@
+# cargo-audit 무시 목록. 각 항목은 메이저 마이그레이션 백로그에 묶인 수용 리스크이며,
+# 해당 메이저 업데이트 시 제거한다. 근거 상세는 docs/reference/residual-risks.md.
+[advisories]
+ignore = [
+    # libsqlite3-sys 0.38.2 (번들 SQLite 3.53.2), 패치는 >=0.39.0 (rusqlite 0.41+).
+    # 신뢰할 수 없는 DB+-wal 쌍을 여는 경우에 노출되는데, 로컬 도구라 자기 DB만 연다.
+    # rusqlite 메이저 마이그레이션 시 제거.
+    "RUSTSEC-2026-0459",
+    # rmcp 2.2.0 OAuth 클라이언트 SSRF, 패치는 >=3.7.0.
+    # tunaRound는 rmcp auth 피처를 켜지 않아 도달 불가. rmcp 3 마이그레이션 시 제거.
+    "RUSTSEC-2026-0457",
+    # rmcp 2.2.0 Streamable HTTP 클라이언트 무제한 버퍼링, 패치는 >=3.9.0.
+    # tunaRound는 HTTP 클라이언트 피처를 켜지 않아 도달 불가. rmcp 3 마이그레이션 시 제거.
+    "RUSTSEC-2026-0462",
+]

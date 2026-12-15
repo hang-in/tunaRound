@@ -4,6 +4,7 @@ version = "0.6.0"
 edition = "2024"
 description = "로컬·LAN의 터미널 에이전트 세션을 토론·검색·A2A 작업 위임으로 묶는 사용자 주도 오케스트레이터(개인 도구)"
 repository = "https://github.com/hang-in/tunaRound"
+homepage = "https://github.com/hang-in/tunaRound"
 license = "AGPL-3.0-only"
 # crates.io 게시 대상이 아닌 애플리케이션이라 실수로 `cargo publish`가 돌지 않게 막는다
 # (release.toml의 publish=false와 belt-and-suspenders. Gemini 리뷰 반영).

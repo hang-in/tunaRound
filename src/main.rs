@@ -508,7 +508,16 @@ fn main() {
                 std::process::exit(1);
             }
         }
-    } else if session_arg.is_some() || db_path.is_some() {
+    } else if session_arg.is_some() || {
+        #[cfg(feature = "sqlite")]
+        {
+            db_path.is_some()
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            false
+        }
+    } {
         // SQLite 세션(--db)에서 재개한다. --session이 없으면 sid="default"인 기존 세션을
         // seed해야 한다. seed 없이 빈 스냅샷으로 시작하면 첫 라운드 persist가 기존
         // default 전사를 전량 교체해 버린다(발견 8). --db 없으면 새 세션(안내).
