@@ -34,7 +34,8 @@
 
 ### Fixed
 
-- Windows에서 러너 자식 프로세스가 `Path` 환경변수를 잃던 문제를 고쳤습니다. 환경변수 allowlist 비교가 대소문자를 무시하도록 바뀌어 Windows 네이티브 표기(`Path`/`ComSpec`/`windir`)도 상속됩니다.
+- Windows에서 opencode Write 실행이 `.cmd` 셰임 spawn 거부로 실패하던 문제를 고쳤습니다. 프롬프트를 argv로 넘기는 opencode는 Write 가드 prefix의 개행만으로도 Rust std의 배치 파일 인자 하드닝에 걸렸습니다. 이제 argv의 개행을 공백으로 평탄화합니다.
+- Windows에서 러너 자식 프로세스가 `Path` 환경변수를 잃던 문제를 고쳤습니다. 환경변수 allowlist 비교가 대소문자를 무시하도록 바뀌어 Windows 네이티브 표기(`Path`/`ComSpec`/`windir`)도 상속되고, Windows 표준 시스템 변수(`SystemDrive`, `ProgramFiles` 등)도 함께 상속됩니다.
 - sqlite 피처를 끈 빌드(`--no-default-features`)가 컴파일되지 않던 회귀를 고쳤습니다.
 - `--db`만으로 재실행할 때 기존 `default` 세션 전사가 빈 스냅샷으로 전량 교체되던 데이터 손실 경로를 막았습니다. 기존 세션을 이어서 열고, 동시 writer가 DB를 바꾼 경우 낡은 스냅샷 저장을 건너뛰고 경고합니다.
 - 같은 메시지 ID의 내용이 바뀌면 옛 validity 판정·요약·벡터가 새 내용에 붙던 문제를 고쳤습니다. FTS 저장이 실패하면 벡터 색인도 중단합니다.

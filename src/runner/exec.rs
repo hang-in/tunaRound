@@ -65,22 +65,42 @@ const ENV_ALLOWLIST: &[&str] = &[
     "TMP",
     "PROCESSOR_ARCHITECTURE",
     "NUMBER_OF_PROCESSORS",
+    // Windows 시스템/셸이 참조하는 나머지 표준 변수(node/npm 셰임·에이전트 CLI 포함).
+    "SystemDrive",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "ProgramData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "OS",
+    "PSModulePath",
+    "PROCESSOR_ARCHITEW6432",
 ];
 
 /// 부모 환경 목록에서 allowlist에 든 변수만 골라낸다(순수 함수, 테스트 대상).
 /// Windows 환경변수 이름은 대소문자 무구분이고 실제 표기는 Path/ComSpec/windir처럼
 /// 네이티브 케이싱이라, 정확 매칭이면 자식이 PATH를 잃는다. 대소문자 무시로 비교한다
 /// (Unix에서 소문자 path까지 허용되지만, 부모가 그 이름을 쓴 경우의 의도된 상속이다).
+fn is_allowed_env(key: &str) -> bool {
+    ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(key))
+}
+
+#[cfg(test)]
 fn filter_env<I>(vars: I) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     vars.into_iter()
-        .filter(|(k, _)| {
-            ENV_ALLOWLIST
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(k))
-        })
+        .filter(|(k, _)| is_allowed_env(k))
         .collect()
 }
 
@@ -183,8 +203,14 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
     // 부모 환경 전체 상속을 끊는다: 브로커 토큰 등 비밀이 에이전트 자식까지 내려가지 않게
     // allowlist만 복사하고, 필요한 비밀은 spec.env로 명시 주입한 것만 더한다.
     cmd.env_clear();
-    for (k, v) in filter_env(std::env::vars()) {
-        cmd.env(k, v);
+    // vars()는 비-UTF8 환경변수가 하나라도 있으면 패닉한다(Windows UTF-16 환경에서 가능).
+    // vars_os로 읽어 이름이 UTF-8인 allowlist 변수만 값은 OsString 그대로 복사한다.
+    for (k, v) in std::env::vars_os() {
+        if let Some(key) = k.to_str()
+            && is_allowed_env(key)
+        {
+            cmd.env(k, v);
+        }
     }
     for (k, v) in &spec.env {
         cmd.env(k, v);

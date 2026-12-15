@@ -48,23 +48,33 @@ pub(crate) fn parse_opencode_stream(stdout: &str) -> RunOutput {
     }
 }
 
+/// argv 한 항목의 개행(CR/LF)을 공백으로 평탄화한다.
+/// Windows에서 실행 파일이 .bat/.cmd 셰임(npm 등)이면 Rust std가 cmd.exe 인젝션 방지
+/// (CVE-2024-24576 하드닝)로 개행 포함 인자를 spawn 단계에서 거부한다
+/// ("batch file arguments are invalid"). 프롬프트를 argv로 넘기는 opencode는
+/// Write 가드 prefix의 구분 개행만으로도 매번 spawn이 실패하므로, argv 전체를
+/// 단일행으로 만든다. 개행은 공백으로 대체돼 의미 손실은 최소다.
+fn flatten_arg_newlines(s: &str) -> String {
+    s.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
 /// `opencode run` argv 조립.
-/// 메시지는 positional arg로 전달(stdin 없음).
-/// 잔여(리뷰 #18): Windows npm 셰임(.cmd) + 개행 포함 프롬프트는 spawn 실패 가능. claude와 달리
-/// stdin 지원 미검증이라 argv 유지. opencode stdin 지원 확인되면 claude와 동형으로 stdin 전환 검토.
+/// 메시지는 positional arg로 전달(stdin 없음). claude와 달리 stdin 지원 미검증이라 argv를
+/// 유지하되, Windows .cmd 셰임 spawn 거부를 막기 위해 개행을 평탄화한다(위 헬퍼 참조).
+/// opencode stdin 지원 확인되면 claude와 동형으로 stdin 전환 검토.
 /// opencode에는 검증된 read-only 강제 플래그가 없어 ReadOnly 모드는 run()에서 거부한다
 /// (모드를 무시하고 쓰기/셸이 가능한 채로 read-only 레인에 태우지 않는다).
 pub(crate) fn build_opencode_args(input: &RunInput, model: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
     if let Some(m) = model {
         args.push("--model".into());
-        args.push(m.to_string());
+        args.push(flatten_arg_newlines(m));
     }
-    args.push(format!(
+    args.push(flatten_arg_newlines(&format!(
         "{}{}",
         super::write_guard_prefix(input.mode),
         input.prompt
-    ));
+    )));
     args
 }
 
@@ -155,6 +165,24 @@ mod tests {
         assert!(j.contains("run") && j.contains("--format json"));
         assert!(j.contains("--model ollama-cloud/gemma3:4b"));
         assert!(args.last().map(|s| s.as_str()) == Some("이 설계 어때?"));
+    }
+
+    #[test]
+    fn write_mode_args_have_no_newlines_for_cmd_shim() {
+        // Windows .cmd 셰임은 개행 포함 argv를 spawn에서 거부한다(BatBadBut 하드닝).
+        // Write 가드 prefix의 구분 개행과 다중행 프롬프트가 모두 평탄화돼야 한다.
+        let input = RunInput {
+            prompt: "첫 줄\n둘째 줄\r\n셋째 줄".into(),
+            mode: RunMode::Write,
+            ..Default::default()
+        };
+        let args = build_opencode_args(&input, Some("ollama-cloud/gemma3:4b"));
+        for a in &args {
+            assert!(!a.contains(['\r', '\n']), "argv에 개행 잔존: {a:?}");
+        }
+        let last = args.last().unwrap();
+        assert!(last.contains("첫 줄 둘째 줄 셋째 줄"), "{last}");
+        assert!(last.contains("[중요 규칙]"), "Write 가드 유지: {last}");
     }
 
     #[test]
