@@ -141,15 +141,26 @@ fn main() {
             profile_capable = true;
             // 토큰은 --token 우선, 없으면 TUNA_BROKER_TOKEN env 폴백(argv 노출 회피).
             serve_token = a.token.or_else(|| std::env::var(ENV_BROKER_TOKEN).ok());
+            // 비-loopback 무토큰·placeholder 토큰은 REPL 시작 전에 하드 거부한다.
+            if let Err(e) = tunaround::mcp::validate_serve_security(&a.addr, serve_token.as_deref())
+            {
+                eprintln!("[core] {e}");
+                std::process::exit(1);
+            }
             core_addr = Some(a.addr);
             db_path = a.common.db;
         }
         #[cfg(feature = "serve")]
         Commands::Serve(a) => {
-            serve_mcp_addr = Some(a.addr);
+            serve_mcp_addr = Some(a.addr.clone());
             // 토큰은 --token 우선, 없으면 TUNA_BROKER_TOKEN env 폴백(argv 노출 회피).
             serve_token = a.token.or_else(|| std::env::var(ENV_BROKER_TOKEN).ok());
             db_path = a.db;
+            if let Err(e) = tunaround::mcp::validate_serve_security(&a.addr, serve_token.as_deref())
+            {
+                eprintln!("[serve] {e}");
+                std::process::exit(1);
+            }
         }
         #[cfg(feature = "mcp")]
         Commands::McpSearch(a) => {
@@ -276,7 +287,16 @@ fn main() {
                                 search_token: search_token.clone(),
                             },
                             selected,
+                            cfg.from_cwd,
                         );
+                        // cwd 설정 신뢰 거부·토큰 해석 실패는 조용히 진행하지 않고 중단한다.
+                        let merged = match merged {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!("[설정] {e}");
+                                std::process::exit(1);
+                            }
+                        };
                         #[cfg(feature = "sqlite")]
                         {
                             db_path = merged.db;
@@ -488,8 +508,19 @@ fn main() {
                 std::process::exit(1);
             }
         }
-    } else if session_arg.is_some() {
-        // --session <id>: SQLite 세션(--db)에서 재개. --db 없으면 새 세션(안내).
+    } else if session_arg.is_some() || {
+        #[cfg(feature = "sqlite")]
+        {
+            db_path.is_some()
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            false
+        }
+    } {
+        // SQLite 세션(--db)에서 재개한다. --session이 없으면 sid="default"인 기존 세션을
+        // seed해야 한다. seed 없이 빈 스냅샷으로 시작하면 첫 라운드 persist가 기존
+        // default 전사를 전량 교체해 버린다(발견 8). --db 없으면 새 세션(안내).
         #[cfg(feature = "sqlite")]
         {
             let mut s =
@@ -502,7 +533,11 @@ fn main() {
                             s.seed_from(ss.into()); // StoredSession → ConversationSnapshot(경계 변환).
                         }
                         Ok(None) => println!("(새 세션: {sid})"),
-                        Err(e) => eprintln!("[session] 세션 로드 실패(새 세션으로 시작): {e}"),
+                        // 로드 실패로 빈 스냅샷에서 시작해도 가드 저장이 기존 전사
+                        // 교체를 막는다. 그 사실을 함께 알린다.
+                        Err(e) => eprintln!(
+                            "[session] 세션 로드 실패(새 세션으로 시작, 기존 전사 보호를 위해 저장이 건너뛰어질 수 있음): {e}"
+                        ),
                     },
                     Err(e) => eprintln!("[session] DB 열기 실패(새 세션으로 시작): {e}"),
                 },
@@ -512,7 +547,9 @@ fn main() {
         }
         #[cfg(not(feature = "sqlite"))]
         {
-            eprintln!("[session] --db 없이 --session 재개 불가(무시)");
+            if session_arg.is_some() {
+                eprintln!("[session] --db 없이 --session 재개 불가(무시)");
+            }
             Session::new_with_indexer(participants, Box::new(registry), sid.clone(), indexer)
         }
     } else {
@@ -567,7 +604,7 @@ fn main() {
         if session.message_count() > 0 {
             match tunaround::store::sqlite::SqliteStore::open(&db_str) {
                 Ok(store) => {
-                    let tok = cli_run::build_index_tokenizer("core");
+                    let (tok, _backend) = cli_run::build_index_tokenizer("core");
                     // 중립 snapshot → 영속 DTO(SqliteStore::save_session은 StoredSession 유지).
                     let ss = tunaround::store::StoredSession::from(session.snapshot());
                     match store.load_session(&sid) {
@@ -655,10 +692,11 @@ fn main() {
         if bind_ok {
             match tunaround::store::sqlite::SqliteStore::open(&db_str) {
                 Ok(store) => {
-                    let core_sync = tunaround::store::retriever::SqliteCoreSync::new(
-                        store,
-                        cli_run::build_index_tokenizer("core"),
-                    );
+                    let (tok, backend) = cli_run::build_index_tokenizer("core");
+                    let core_sync = tunaround::store::retriever::SqliteCoreSync::new(store, tok)
+                        .with_index_identity(
+                            tunaround::store::index_identity::IndexIdentity::for_tokenizer(backend),
+                        );
                     session = session.with_core_sync(Some(Box::new(core_sync)));
                 }
                 Err(e) => eprintln!("[core] core-sync DB 열기 실패(병합 비활성): {e}"),

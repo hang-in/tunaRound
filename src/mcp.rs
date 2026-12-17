@@ -30,7 +30,7 @@ mod tasks;
 #[cfg(feature = "serve")]
 mod server;
 #[cfg(feature = "serve")]
-pub use server::{serve_http_mcp_on_listener, start_http_mcp_server};
+pub use server::{serve_http_mcp_on_listener, start_http_mcp_server, validate_serve_security};
 
 mod params;
 pub use params::*;
@@ -783,6 +783,7 @@ mod tests {
                 task_id: "t1".into(),
                 result: "결과".into(),
                 agent: None,
+                claim_generation: None,
             }))
             .await;
         assert!(result.is_ok());
@@ -850,6 +851,7 @@ mod tests {
                 task_id: "t1".into(),
                 result: "완료 보고".into(),
                 agent: None,
+                claim_generation: None,
             }))
             .await;
         assert!(result.is_ok());
@@ -891,6 +893,7 @@ mod tests {
                 task_id: "nope".into(),
                 result: "결과".into(),
                 agent: None,
+                claim_generation: None,
             }))
             .await;
         assert!(result.is_ok());
@@ -981,6 +984,7 @@ mod tests {
                 task_id: "t1".into(),
                 result: "worker-b의 결과".into(),
                 agent: Some("worker-b".into()),
+                claim_generation: None,
             }))
             .await;
         let mismatched = mismatched.unwrap();
@@ -1001,6 +1005,7 @@ mod tests {
                 task_id: "t1".into(),
                 result: "worker-a의 결과".into(),
                 agent: Some("worker-a".into()),
+                claim_generation: None,
             }))
             .await;
         assert_eq!(

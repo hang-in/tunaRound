@@ -286,17 +286,19 @@ impl McpHttpClient {
         .await
     }
 
-    /// complete_task(task_id, result, agent) 얇은 래퍼. agent는 first-completer-wins 완료자 검증에
-    /// 쓰인다(claimed_by와 불일치하면 서버가 거부).
+    /// complete_task(task_id, result, agent, claim_generation) 얇은 래퍼. agent는
+    /// first-completer-wins 완료자 검증에, claim_generation은 lease fencing 검증에 쓰인다
+    /// (불일치하면 서버가 거부).
     pub async fn complete_task(
         &self,
         task_id: &str,
         result: &str,
         agent: Option<&str>,
+        claim_generation: Option<i64>,
     ) -> Result<String, String> {
         self.call_tool(
             "complete_task",
-            json!({ "task_id": task_id, "result": result, "agent": agent }),
+            json!({ "task_id": task_id, "result": result, "agent": agent, "claim_generation": claim_generation }),
         )
         .await
     }
@@ -307,10 +309,11 @@ impl McpHttpClient {
         task_id: &str,
         reason: &str,
         agent: Option<&str>,
+        claim_generation: Option<i64>,
     ) -> Result<String, String> {
         self.call_tool(
             "fail_task",
-            json!({ "task_id": task_id, "reason": reason, "agent": agent }),
+            json!({ "task_id": task_id, "reason": reason, "agent": agent, "claim_generation": claim_generation }),
         )
         .await
     }
@@ -373,10 +376,15 @@ impl McpHttpClient {
 
     /// extend_task_lease(task_id, agent) 얇은 래퍼(워커가 실행 중 자기 task의 lease를 주기 연장,
     /// 장기 task requeue 방지, v2-49 #6). agent는 claimed_by와 일치해야 성공한다.
-    pub async fn extend_lease(&self, task_id: &str, agent: &str) -> Result<String, String> {
+    pub async fn extend_lease(
+        &self,
+        task_id: &str,
+        agent: &str,
+        claim_generation: Option<i64>,
+    ) -> Result<String, String> {
         self.call_tool(
             "extend_task_lease",
-            json!({ "task_id": task_id, "agent": agent }),
+            json!({ "task_id": task_id, "agent": agent, "claim_generation": claim_generation }),
         )
         .await
     }
@@ -390,6 +398,17 @@ impl McpHttpClient {
         )
         .await
     }
+}
+
+/// claim_task 응답 텍스트에서 lease fencing token(claim_generation=<n>)을 뽑는다(순수 함수).
+/// 구 브로커 응답에는 없으므로 None(그 경우 generation 없이 기존 가드만으로 동작).
+pub fn parse_claim_generation(claim_response: &str) -> Option<i64> {
+    let rest = claim_response.split("claim_generation=").nth(1)?;
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    token.parse().ok()
 }
 
 /// SSE 프레이밍(`data: ...` 라인들) 안에서 JSON-RPC 응답 페이로드를 찾아 파싱한다. 서버(rmcp
@@ -458,6 +477,20 @@ fn parse_jsonrpc_sse(text: &str, tool_name: &str, expected_id: u64) -> Result<St
 #[cfg(all(test, feature = "worker", feature = "serve"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_claim_generation_extracts_fencing_token() {
+        assert_eq!(
+            parse_claim_generation("착수됨: task_id=t1 state=working claim_generation=7"),
+            Some(7)
+        );
+        // 구 브로커 응답(generation 없음)은 None으로 하위호환.
+        assert_eq!(
+            parse_claim_generation("착수됨: task_id=t1 state=working"),
+            None
+        );
+        assert_eq!(parse_claim_generation("claim_generation=abc"), None);
+    }
     use std::sync::Arc;
 
     /// 테스트 전용 빈 retriever(mcp.rs의 NullRetriever와 동등, 이 모듈 자체에는 검색 로직 불요).

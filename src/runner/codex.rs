@@ -245,8 +245,10 @@ impl Runner for CodexRunner {
             cwd: input.project_path.clone(),
             stdin: Some(prompt),
             idle_timeout: self.idle_timeout,
+            cancel: input.cancel.clone(),
             label: "codex".to_string(),
             env: child_env,
+            ..Default::default()
         };
         let stdout = run_with_watchdog(&spec)?;
         let out = parse_codex_stream(&stdout);

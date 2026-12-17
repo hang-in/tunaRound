@@ -7,6 +7,11 @@ pub trait Embedder: Send + Sync {
     /// 모델 정체성(provider:model). 벡터 증분 색인의 무효화 키 일부.
     /// 이 값이 바뀌면(모델 교체) 같은 내용이라도 재임베딩해야 stale 벡터를 막는다.
     fn model_id(&self) -> String;
+    /// 임베딩 엔드포인트 식별자. 원격 임베더만 값을 갖고, 자격증명은 제거한 형태여야 한다.
+    /// DB 인덱스 정체성 기록에 쓰인다. 로컬·목 임베더는 None이다.
+    fn endpoint(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 결정적 MockEmbedder: 텍스트 FNV-1a 해시 시드 -> LCG PRNG -> L2 정규화. 테스트/폴백용.
@@ -170,6 +175,33 @@ impl Embedder for OllamaEmbedder {
     fn model_id(&self) -> String {
         format!("ollama:{}", self.model)
     }
+
+    fn endpoint(&self) -> Option<String> {
+        Some(sanitize_endpoint(&self.endpoint))
+    }
+}
+
+/// 엔드포인트 URL에서 자격증명(userinfo)과 쿼리·프래그먼트를 제거한다.
+/// 정체성 기록·경고 문구에 비밀값이 남지 않게 하기 위함이다.
+#[cfg(feature = "semantic")]
+fn sanitize_endpoint(raw: &str) -> String {
+    let without_query = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return without_query.to_string();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    format!("{scheme}://{host}{path}")
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -227,6 +259,17 @@ mod tests {
         assert_eq!(e.dim(), 768);
         assert!(e.cache_dim(1024).is_err());
         assert_eq!(e.dim(), 768);
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn endpoint_identity_strips_credentials_and_query() {
+        let e = OllamaEmbedder::new("http://user:secret@127.0.0.1:11435/ollama/?token=x", "m");
+        assert_eq!(
+            e.endpoint().as_deref(),
+            Some("http://127.0.0.1:11435/ollama"),
+            "자격증명·쿼리는 정체성 기록에 남지 않음"
+        );
     }
 
     #[cfg(feature = "semantic")]

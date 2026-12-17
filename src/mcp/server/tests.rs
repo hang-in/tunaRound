@@ -86,6 +86,12 @@ mod dashboard_goal_gate {
         )
     }
 
+    fn goal_headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(DASHBOARD_HEADER, "1".parse().unwrap());
+        h
+    }
+
     async fn read_body(resp: axum::response::Response) -> (axum::http::StatusCode, String) {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -101,7 +107,8 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             valid_body(),
         )
         .await;
@@ -124,7 +131,8 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             valid_body(),
         )
         .await;
@@ -151,7 +159,8 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             valid_body(),
         )
         .await;
@@ -172,6 +181,7 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
+            axum::Extension(Arc::new(None::<String>)),
             headers,
             valid_body(),
         )
@@ -191,7 +201,8 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             axum::body::Bytes::from("이건 JSON이 아님"),
         )
         .await;
@@ -209,7 +220,8 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store.clone()),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             empty_text,
         )
         .await;
@@ -225,7 +237,8 @@ mod dashboard_goal_gate {
         let resp2 = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             empty_targets,
         )
         .await;
@@ -249,7 +262,8 @@ mod dashboard_goal_gate {
         let resp = dashboard_goal_handler(
             axum::extract::ConnectInfo(addr),
             axum::extract::State(store),
-            axum::http::HeaderMap::new(),
+            axum::Extension(Arc::new(None::<String>)),
+            goal_headers(),
             body,
         )
         .await;
@@ -271,7 +285,7 @@ mod dashboard_goal_gate {
     }
 }
 
-// /dashboard/search의 a2a/ 화자 스코프 필터(비-a2a 세션버스 전사가 무인증 대시보드로 새지 않게)와
+// /dashboard/search의 a2a/ 화자 스코프 필터(비-a2a 세션버스 전사가 대시보드로 새지 않게)와
 // take(20) 상한·retrieve Err의 500 표면화를 실제 HTTP 왕복으로 검증한다.
 #[cfg(feature = "serve")]
 mod dashboard_search_scope {
@@ -385,40 +399,103 @@ mod dashboard_search_scope {
     }
 }
 
-// 비-loopback+무토큰 경고(soft enforcement) 순수 함수 테스트.
+// 보안 경계 가드(Host/Origin·바인드 검증·대시보드 인증) 순수 함수 테스트.
 #[cfg(feature = "serve")]
-mod insecure_bind_warning {
+mod security_guard {
     use super::super::*;
 
-    #[test]
-    fn wildcard_without_token_warns() {
-        assert!(warn_if_insecure_bind("0.0.0.0:8770", false).is_some());
+    fn headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
     }
 
     #[test]
-    fn loopback_without_token_is_silent() {
-        assert!(warn_if_insecure_bind("127.0.0.1:8770", false).is_none());
+    fn host_allowlist_accepts_localhost_and_ip_literals_only() {
+        assert!(host_allowed("127.0.0.1:8770"));
+        assert!(host_allowed("localhost:8770"));
+        assert!(host_allowed("broker.localhost:8770"));
+        assert!(host_allowed("[::1]:8770"));
+        // LAN IP 리터럴은 리바인딩 표면이 아니라 허용한다(기존 원격 클라이언트 유지).
+        assert!(host_allowed("192.0.2.10:8770"));
+        // DNS 이름은 리바인딩 도메인일 수 있어 거부한다.
+        assert!(!host_allowed("evil.example:8770"));
+        assert!(!host_allowed("win-pc:8770"));
+        assert!(!host_allowed("127.0.0.1.evil.example:8770"));
+        assert!(!host_allowed(""));
     }
 
     #[test]
-    fn wildcard_with_token_is_silent() {
-        assert!(warn_if_insecure_bind("0.0.0.0:8770", true).is_none());
+    fn origin_must_match_host_authority() {
+        assert!(host_origin_allowed(&headers(&[("host", "127.0.0.1:8770")])));
+        assert!(host_origin_allowed(&headers(&[
+            ("host", "127.0.0.1:8770"),
+            ("origin", "http://127.0.0.1:8770"),
+        ])));
+        // cross-site Origin과 리바인딩 Host는 거부한다.
+        assert!(!host_origin_allowed(&headers(&[
+            ("host", "127.0.0.1:8770"),
+            ("origin", "http://evil.example"),
+        ])));
+        assert!(!host_origin_allowed(&headers(&[
+            ("host", "evil.example:8770"),
+            ("origin", "http://evil.example:8770"),
+        ])));
+        assert!(!host_origin_allowed(&headers(&[
+            ("host", "127.0.0.1:8770"),
+            ("origin", "null"),
+        ])));
+        // Host 자체가 없으면 거부한다.
+        assert!(!host_origin_allowed(&headers(&[])));
     }
 
     #[test]
-    fn ipv6_wildcard_without_token_warns() {
-        assert!(warn_if_insecure_bind("[::]:8770", false).is_some());
+    fn non_loopback_without_token_is_hard_rejected() {
+        assert!(validate_serve_security("0.0.0.0:8770", None).is_err());
+        assert!(validate_serve_security("[::]:8770", None).is_err());
+        assert!(validate_serve_security("192.0.2.10:8770", None).is_err());
+        assert!(validate_serve_security("broker.example:8770", None).is_err());
+        assert!(validate_serve_security("127.0.0.1:8770", None).is_ok());
+        assert!(validate_serve_security("localhost:8770", None).is_ok());
+        assert!(validate_serve_security("[::1]:8770", None).is_ok());
+        assert!(validate_serve_security("0.0.0.0:8770", Some("real-token")).is_ok());
     }
 
     #[test]
-    fn ipv6_loopback_without_token_is_silent() {
-        assert!(warn_if_insecure_bind("[::1]:8770", false).is_none());
+    fn empty_or_placeholder_token_is_rejected_on_any_bind() {
+        assert!(validate_serve_security("127.0.0.1:8770", Some("")).is_err());
+        assert!(validate_serve_security("127.0.0.1:8770", Some("   ")).is_err());
+        assert!(
+            validate_serve_security("0.0.0.0:8770", Some(crate::config::TOKEN_PLACEHOLDER))
+                .is_err()
+        );
     }
 
     #[test]
-    fn unparseable_host_is_silent_by_conservative_design() {
-        // 포트 없는/애매한 문자열은 오탐 방지를 위해 경고를 생략한다.
-        assert!(warn_if_insecure_bind("localhost", false).is_none());
+    fn dashboard_auth_accepts_bearer_or_login_cookie() {
+        let expected = Some("tok; with space".to_string());
+        let bearer = format!("Bearer {}", expected.as_deref().unwrap());
+        assert!(dashboard_authorized(
+            &headers(&[("authorization", bearer.as_str())]),
+            &expected
+        ));
+        // 쿠키는 percent-encoding된 토큰을 받는다(로그인 핸들러 발급 형식과 왕복).
+        assert!(dashboard_authorized(
+            &headers(&[("cookie", "tuna_dashboard_token=tok%3B%20with%20space")]),
+            &expected
+        ));
+        assert!(!dashboard_authorized(&headers(&[]), &expected));
+        assert!(!dashboard_authorized(
+            &headers(&[("authorization", "Bearer wrong")]),
+            &expected
+        ));
+        // 토큰 미설정 코어는 게이트가 열려 있다(loopback 바인드 전제).
+        assert!(dashboard_authorized(&headers(&[]), &None));
     }
 }
 
@@ -1571,14 +1648,11 @@ fn percent_decode_handles_plus_hex_and_malformed_sequences() {
     assert_eq!(percent_decode("%ED%94%BC%EB%93%9C"), "피드");
 }
 
-// 대시보드 health/human-ping/deregister 핸들러 계약 + 토큰 설정 시 /dashboard/* 읽기가 bearer
-// 게이트 밖(무인증)이라는 라우터 합성 계약(v2-45 관제탑 원칙: 읽기는 항상 무인증 관전 가능).
+// 대시보드 health/human-ping/deregister 핸들러 계약 + 토큰 설정 시 /dashboard/* 데이터가 인증
+// 게이트 안에 있다는 라우터 합성 계약을 실제 HTTP 왕복으로 검증한다.
 #[cfg(feature = "serve")]
 mod dashboard_health_and_write_handlers {
     use super::super::*;
-
-    /// initialize 요청 본문(mcp_client.rs 테스트·http_serve 테스트와 동일한 MCP 2025-03-26 프로토콜).
-    const INIT_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
 
     struct NullRetriever;
     impl crate::orchestrator::ContextRetriever for NullRetriever {
@@ -1599,12 +1673,11 @@ mod dashboard_health_and_write_handlers {
         ))
     }
 
-    /// 토큰이 설정된 코어라도 /dashboard/roster·/dashboard/events(읽기)는 인증 없이 200이어야
-    /// 한다(관제탑 원칙: 원격 관전은 무인증, /mcp·/a2a만 bearer로 게이트). 라우터 조립에서
-    /// dashboard 서브라우터가 bearer 미들웨어 바깥(authed와 별도 merge)에 있다는 계약을 실제
-    /// HTTP 왕복으로 고정한다.
+    /// 토큰이 설정된 코어에서는 대시보드 데이터 라우트(roster·events·search·health·
+    /// presence-timeline)가 인증 게이트 안에 있어야 한다. 무인증 401, Bearer 200, 로그인 쿠키
+    /// 발급 후 쿠키 200, 리바인딩 Host 403을 실제 HTTP 왕복으로 고정한다.
     #[tokio::test]
-    async fn dashboard_reads_bypass_bearer_gate_even_with_token_configured() {
+    async fn dashboard_data_routes_require_auth_when_token_configured() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1623,31 +1696,141 @@ mod dashboard_health_and_write_handlers {
             .await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
 
-        // 헤더(Authorization) 없이 GET -> 200이어야 함(무인증 읽기).
+        for path in [
+            "/dashboard/roster",
+            "/dashboard/events",
+            "/dashboard/health",
+            "/dashboard/presence-timeline",
+            "/dashboard/search?q=x",
+        ] {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .expect("무인증 get");
+            assert_eq!(resp.status(), 401, "{path}는 토큰 없이 401이어야 함");
+            let resp = client
+                .get(format!("{base}{path}"))
+                .bearer_auth("secret-tok")
+                .send()
+                .await
+                .expect("bearer get");
+            assert_eq!(resp.status(), 200, "{path}는 Bearer로 200이어야 함");
+        }
+
+        // 로그인: 커스텀 헤더 없는 제출은 CSRF 방어로 403, 올바른 토큰+헤더는 쿠키 발급.
+        let resp = client
+            .post(format!("{base}/dashboard/login"))
+            .json(&serde_json::json!({"token": "secret-tok"}))
+            .send()
+            .await
+            .expect("login 헤더 없음");
+        assert_eq!(resp.status(), 403, "커스텀 헤더 없는 login은 403이어야 함");
+        let resp = client
+            .post(format!("{base}/dashboard/login"))
+            .header(DASHBOARD_HEADER, "1")
+            .json(&serde_json::json!({"token": "wrong"}))
+            .send()
+            .await
+            .expect("login 오답");
+        assert_eq!(resp.status(), 401, "틀린 토큰 login은 401이어야 함");
+        let resp = client
+            .post(format!("{base}/dashboard/login"))
+            .header(DASHBOARD_HEADER, "1")
+            .json(&serde_json::json!({"token": "secret-tok"}))
+            .send()
+            .await
+            .expect("login 정답");
+        assert_eq!(resp.status(), 200, "올바른 토큰 login은 200이어야 함");
+        let cookie = resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("Set-Cookie 발급")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let resp = client
+            .get(format!("{base}/dashboard/roster"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .expect("쿠키 get");
+        assert_eq!(resp.status(), 200, "로그인 쿠키로 roster가 열려야 함");
+
+        // DNS 리바인딩: 공격자 도메인 Host는 토큰이 있어도 403이어야 한다.
+        let resp = client
+            .get(format!("{base}/dashboard/roster"))
+            .bearer_auth("secret-tok")
+            .header(reqwest::header::HOST, "evil.example")
+            .send()
+            .await
+            .expect("리바인딩 get");
+        assert_eq!(resp.status(), 403, "허용 목록 밖 Host는 403이어야 함");
+        // cross-site Origin도 거부한다.
+        let resp = client
+            .get(format!("{base}/dashboard/roster"))
+            .bearer_auth("secret-tok")
+            .header(reqwest::header::ORIGIN, "http://evil.example")
+            .send()
+            .await
+            .expect("cross-site get");
+        assert_eq!(resp.status(), 403, "cross-site Origin은 403이어야 함");
+
+        // goal: 토큰 코어에서는 무인증 제출이 401, 인증+커스텀 헤더면 loopback 제출이 열린다.
+        let goal_body = serde_json::json!({"text": "목표", "targets": ["target-uuid"]});
+        let resp = client
+            .post(format!("{base}/dashboard/goal"))
+            .header(DASHBOARD_HEADER, "1")
+            .json(&goal_body)
+            .send()
+            .await
+            .expect("goal 무인증");
+        assert_eq!(resp.status(), 401, "토큰 코어의 무인증 goal은 401이어야 함");
+        let resp = client
+            .post(format!("{base}/dashboard/goal"))
+            .header(DASHBOARD_HEADER, "1")
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&goal_body)
+            .send()
+            .await
+            .expect("goal 쿠키 인증");
+        assert_eq!(resp.status(), 200, "로그인 쿠키 goal은 200이어야 함");
+    }
+
+    /// 토큰 미설정 + loopback 바인드에서는 기존 UX대로 대시보드 읽기가 무인증으로 열려야 한다.
+    #[tokio::test]
+    async fn dashboard_reads_open_when_no_token_on_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let retriever = Arc::new(NullRetriever) as Arc<dyn crate::orchestrator::ContextRetriever>;
+        tokio::spawn(async move {
+            let _ = serve_http_mcp_on_listener(
+                listener,
+                retriever,
+                None,
+                None,
+                None,
+                None,
+                test_store(),
+            )
+            .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         let roster = reqwest::get(format!("http://127.0.0.1:{port}/dashboard/roster"))
             .await
             .expect("roster get");
-        assert_eq!(roster.status(), 200, "roster는 토큰 없이도 읽혀야 함");
-
-        let events = reqwest::get(format!("http://127.0.0.1:{port}/dashboard/events"))
-            .await
-            .expect("events get");
-        assert_eq!(events.status(), 200, "events도 토큰 없이 접속 가능해야 함");
-
-        // 대조: /mcp는 같은 코어에서 토큰 없이 401(bearer 게이트 안쪽).
-        let mcp_resp = reqwest::Client::new()
-            .post(format!("http://127.0.0.1:{port}/mcp"))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .body(INIT_BODY)
-            .send()
-            .await
-            .expect("mcp post");
         assert_eq!(
-            mcp_resp.status(),
-            401,
-            "/mcp는 같은 코어에서 토큰 없이 401이어야 함(대시보드와 게이트 분리 대조군)"
+            roster.status(),
+            200,
+            "무토큰 loopback roster는 열려 있어야 함"
         );
     }
 

@@ -16,6 +16,10 @@ pub const GET_TASK_MAX_WAIT_SECS: u64 = 120;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PollTaskDto {
     pub id: String,
+    /// 발신자 id(자기신고 값). 워커가 프롬프트에 명시해 수신 측이 출처를 판정할 재료로 쓴다.
+    /// 구 브로커 JSON에는 없어 default로 하위호환한다.
+    #[serde(default)]
+    pub from_agent: String,
     pub state: String,
     pub context_id: Option<String>,
     pub msg: String,
@@ -48,12 +52,14 @@ mod tests {
         let tasks = vec![
             PollTaskDto {
                 id: "a".repeat(32),
+                from_agent: "win-claude".into(),
                 state: "submitted".into(),
                 context_id: Some("projA".into()),
                 msg: "리뷰\n\n부탁 [본문]".into(), // 개행·한글·브래킷.
             },
             PollTaskDto {
                 id: "b".repeat(32),
+                from_agent: "mac-claude".into(),
                 state: "working".into(),
                 context_id: None,
                 msg: "진행".into(),

@@ -243,6 +243,7 @@ pub fn run_round(
             project_path: None,
             mode,
             pull,
+            cancel: None,
         };
         match runner.run(&run_input) {
             Ok(out) => same_round.push(Utterance::new(part.label(), out.content)),

@@ -1,6 +1,8 @@
 # tunaRound - Claude Code Handoff
 
-> 이 파일은 다음 세션이 이어가기 위한 핸드오프입니다. 제품/설계 전모는 [docs/design/tunaRound-v1-design_2026-06-29.md](docs/design/tunaRound-v1-design_2026-06-29.md)(현행 spec).
+> 이 파일은 다음 세션이 이어가기 위한 핸드오프입니다. v1 설계 기록은 역사 문서이며, 현행 동작의 정본은 README와 docs/reference/입니다.
+
+> **2026-12-15 재개 세션**: 5개월 정지 후 전체 코드 리뷰 로드맵 1-8을 브랜치 `resume/roadmap-2026-12`에 구현했습니다(보안 경계·데이터 손실 P0, 실행 안전성, 상태기계, 검색 정체성, 드리프트, 문서). 다음 단계는 도그푸딩 후 v0.6.1 릴리스 승인과 #151 오너 결정 2건입니다. 상세는 checklist.md 상단 재개 섹션과 docs/reference/residual-risks.md를 보세요. 아래 현재 상태 서술은 세션32 시점 기록입니다.
 
 ## 표기 / 작업 규칙 (tuna 생태계 공통)
 

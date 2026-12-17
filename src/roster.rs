@@ -9,12 +9,14 @@ use crate::runner::opencode::OpencodeRunner;
 
 /// 로스터 파일 루트. 좌석 목록.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Roster {
     pub seats: Vec<SeatConfig>,
 }
 
 /// 한 좌석 설정. engine 필수, 나머지는 기본값.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeatConfig {
     pub engine: String,
     #[serde(default)]
@@ -31,7 +33,20 @@ pub struct SeatConfig {
 
 /// JSON 문자열을 Roster로 파싱한다.
 pub fn parse_roster(json: &str) -> Result<Roster, String> {
-    serde_json::from_str(json).map_err(|e| format!("로스터 파싱 실패: {e}"))
+    let roster: Roster =
+        serde_json::from_str(json).map_err(|e| format!("로스터 파싱 실패: {e}"))?;
+    // api_key_env + 원격 base_url 조합은 환경변수 비밀을 그 URL로 보내는 경로라 출처를 드러낸다.
+    for seat in &roster.seats {
+        if let (Some(env), Some(base)) = (&seat.api_key_env, &seat.base_url)
+            && !crate::config::url_host_is_loopback(base)
+        {
+            eprintln!(
+                "[로스터] 경고: 좌석 '{}'이 환경변수 {env}의 키를 원격 base_url({base})로 보냅니다.",
+                seat.engine
+            );
+        }
+    }
+    Ok(roster)
 }
 
 /// 파일에서 로스터를 읽어 파싱한다.
@@ -176,6 +191,13 @@ mod tests {
         assert_eq!(roster.seats[0].role.as_deref(), Some("proposer"));
         assert_eq!(roster.seats[1].role, None); // 기본 None
         assert_eq!(roster.seats[1].instruction, ""); // 기본 빈 문자열
+    }
+
+    #[test]
+    fn parse_roster_rejects_unknown_fields() {
+        // 오타 키(api_key 등)가 조용히 무시되지 않는다(fail-open 방지).
+        assert!(parse_roster(r#"{"seats":[],"extra":1}"#).is_err());
+        assert!(parse_roster(r#"{"seats":[{"engine":"claude","api_key":"x"}]}"#).is_err());
     }
 
     #[test]

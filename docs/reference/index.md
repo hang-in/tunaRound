@@ -12,6 +12,7 @@
 | [global-claude-config-snapshot_2026-06-30.md](global-claude-config-snapshot_2026-06-30.md) | 전역 Claude/COMMON 설정 스냅샷(맥) — Windows 비교용 | snapshot(시점, non-canonical) |
 | [dev-mac-windows.md](dev-mac-windows.md) | 맥↔윈도우 왕복 개발 가이드 | 상시참조 |
 | [kiwi-windows-setup.md](kiwi-windows-setup.md) | Kiwi 윈도우 설치 | 상시참조 |
+| [residual-risks.md](residual-risks.md) | 수용된 잔여 리스크 목록(이슈 승격 후보) | 상시참조 |
 | [release-readiness-v0.1.0_2026-07-02.md](release-readiness-v0.1.0_2026-07-02.md) | v0.1.0 릴리스 준비(도그푸딩+맥검증+체크리스트) | snapshot(시점) |
 
 ## 갱신 정책

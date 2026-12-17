@@ -27,6 +27,10 @@ mod sqlite_retriever {
         store: std::sync::Mutex<SqliteStore>,
         tok: Box<dyn Fn(&str) -> String + Send + Sync>,
         embedder: Option<Box<dyn crate::store::embedding::Embedder>>,
+        /// 검색 인덱스 정체성. 비어 있으면 확인을 생략한다(테스트·레거시 구성).
+        identity: crate::store::index_identity::IndexIdentity,
+        /// 이미 출력한 정체성 경고. 질의마다 같은 경고를 반복하지 않기 위함이다.
+        identity_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     }
 
     impl SqliteRetriever {
@@ -40,6 +44,42 @@ mod sqlite_retriever {
                 store: std::sync::Mutex::new(store),
                 tok,
                 embedder,
+                identity: crate::store::index_identity::IndexIdentity::default(),
+                identity_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
+            }
+        }
+
+        /// 검색 인덱스 정체성을 설정하고 DB 기록과 즉시 대조해 불일치를 경고한다.
+        pub fn with_index_identity(
+            mut self,
+            identity: crate::store::index_identity::IndexIdentity,
+        ) -> Self {
+            self.identity = identity;
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_identity(&store);
+            drop(store);
+            self
+        }
+
+        /// 정체성을 DB와 대조하고 새 경고만 출력한다. 확인 실패는 검색을 막지 않는다.
+        fn check_identity(&self, store: &SqliteStore) {
+            let identity = self
+                .identity
+                .clone()
+                .with_embedder(self.embedder.as_deref());
+            match identity.check_and_record(store, false) {
+                Ok(warnings) => {
+                    let mut warned = self
+                        .identity_warned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for w in warnings {
+                        if warned.insert(w.clone()) {
+                            eprintln!("[tunaRound] {w}");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("[tunaRound] 인덱스 정체성 확인 실패: {e}"),
             }
         }
     }
@@ -282,6 +322,8 @@ mod sqlite_retriever {
 
             // 벡터 검색 직전 store 락 재획득(#4: 임베딩은 이미 끝났으니 여기서부터 다시 락을 쥔다).
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            // 임베딩 후에는 차원을 알 수 있으므로 정체성을 한 번 더 대조·기록한다.
+            self.check_identity(&store);
 
             // 벡터 검색(세션 다양성 cap을 위해 over-fetch, model_id·dim 필터로 크로스모델 오염 방지 #2).
             // 실패=FTS 단독 폴백(Err로 승격 안 함, #1과 동일하게 bm25 순서 보존).
@@ -412,6 +454,21 @@ mod sqlite_transcript {
     use crate::store::sqlite::SqliteStore;
     use crate::types::Utterance;
 
+    /// 정체성을 DB와 한 번 대조해 경고를 출력한다. 확인 실패는 쓰기를 막지 않는다.
+    fn check_identity_once(
+        identity: &crate::store::index_identity::IndexIdentity,
+        store: &SqliteStore,
+    ) {
+        match identity.check_and_record(store, false) {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!("[tunaRound] {w}");
+                }
+            }
+            Err(e) => eprintln!("[tunaRound] 인덱스 정체성 확인 실패: {e}"),
+        }
+    }
+
     /// 세션 전사 전체(또는 마지막 N턴)를 활성 경로(root->head)로 읽어 오는 구현.
     /// rusqlite Connection은 Send이지만 Sync가 아니므로 Mutex로 감싼다.
     pub struct SqliteTranscriptReader {
@@ -463,6 +520,17 @@ mod sqlite_transcript {
                 tok,
             }
         }
+
+        /// 검색 인덱스 정체성을 DB 기록과 대조해 불일치를 경고한다(append 색인 경로).
+        pub fn with_index_identity(
+            self,
+            identity: crate::store::index_identity::IndexIdentity,
+        ) -> Self {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            check_identity_once(&identity, &store);
+            drop(store);
+            self
+        }
     }
 
     impl crate::orchestrator::TranscriptWriter for SqliteTranscriptWriter {
@@ -491,6 +559,17 @@ mod sqlite_transcript {
                 store: std::sync::Mutex::new(store),
                 tok,
             }
+        }
+
+        /// 검색 인덱스 정체성을 DB 기록과 대조해 불일치를 경고한다(append 색인 경로).
+        pub fn with_index_identity(
+            self,
+            identity: crate::store::index_identity::IndexIdentity,
+        ) -> Self {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            check_identity_once(&identity, &store);
+            drop(store);
+            self
         }
     }
 

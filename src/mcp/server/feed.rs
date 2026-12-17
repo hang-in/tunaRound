@@ -71,7 +71,7 @@ pub(super) struct DashboardEventsQuery {
 }
 
 /// 재생 상한(replay·since 두 경로 공통). 재생은 피드 창(최근 N건, 현재 200)용 표면이라 전 테이블 덤프
-/// 수준의 N을 막는다(원격 관전자도 무인증으로 붙는 엔드포인트라 방어적 상한). since 경로는 이 상한에서
+/// 수준의 N을 막는다(인증된 관전자도 과도하게 붙을 수 있는 엔드포인트라 방어적 상한). since 경로는 이 상한에서
 /// 잘리면 스냅샷만 보내고 스트림을 정상 종료한다(catch-up 연쇄, 핸들러 주석 참조).
 #[cfg(feature = "serve")]
 pub(super) const DASHBOARD_REPLAY_MAX: usize = 500;

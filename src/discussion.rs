@@ -604,6 +604,30 @@ async fn gate_wait(
             }
             return GateOutcome::Proceed { steer, conclude };
         }
+        // 표식이 외부에서 terminal이 됐으면(격리·취소·수동 마감) 게이트를 종료한다.
+        // 안 그러면 driver가 무기한 대기하며 동시 1건 슬롯을 점유한다. 조회 오류는
+        // 일시 장애로 보고 다음 폴에서 재판정한다.
+        {
+            let sid = sentinel.clone();
+            if let Ok(task) = with_store(store, move |s| s.get_task(&sid)).await {
+                match task {
+                    Some(t) if t.state.is_terminal() => {
+                        set_gate(GateState::Idle);
+                        return GateOutcome::Abort(format!(
+                            "게이트 표식 task가 {} 상태로 종료되어 게이트를 닫습니다",
+                            t.state.as_str()
+                        ));
+                    }
+                    None => {
+                        set_gate(GateState::Idle);
+                        return GateOutcome::Abort(
+                            "게이트 표식 task가 사라져 게이트를 닫습니다".to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         // 표식 lease 자동연장(워커 관례 답습). 만료 requeue로 submitted가 됐으면 재claim으로 복구.
         if last_extend.elapsed().as_secs() >= cfg.sentinel_extend_secs {
             last_extend = std::time::Instant::now();
@@ -751,9 +775,84 @@ async fn run_seat(
     }
 }
 
-/// 토론 driver 본체. start_discussion이 tokio::spawn으로 띄운다. 모든 종료 경로에서 레지스트리 점유를
-/// 해제한다(FinishGuard=패닉 포함). 전사 append 실패는 치명(전사가 정본)이라 토론을 중단한다.
+/// 토론 driver 진입점. 토론 전체 수명 동안 liveness 표식 task를 유지한다: 라운드 task가
+/// terminal이 된 직후~다음 발행 전 창에서 브로커가 재기동해도 열린 표식이 기동 고아
+/// sweep(fail_orphan_debate_tasks)에 걸려 failed 통지가 나간다(무통지 종료 창 봉합).
+/// 표식은 driver가 자가 claim하고 주기적으로 lease를 연장하며, 정상 종료 시 canceled로
+/// 마감한다(canceled는 watch-results가 배달하지 않아 인박스 소음이 없다).
 pub async fn run_discussion(
+    spec: DiscussionSpec,
+    store: Arc<Mutex<SqliteStore>>,
+    writer: Arc<dyn TranscriptWriter>,
+    registry: Arc<DiscussionRegistry>,
+    control: DiscussionControl,
+    cfg: DriverConfig,
+) {
+    let ns = debate_ns(&spec.id);
+    let sentinel_text = format!(
+        "[토론 진행 표식] 토론 {} 진행 중. driver가 이 task를 더 유지하지 못하면(브로커 재기동 등) failed로 마감되어 인박스에 통지됩니다. 주제: {}",
+        spec.id,
+        spec.topic.chars().take(60).collect::<String>()
+    );
+    let sentinel = match issue_driver_task(&store, &ns, &sentinel_text).await {
+        Ok(id) => Some(id),
+        Err(e) => {
+            // 표식 발행 실패는 store 병증 클래스다. 토론 자체는 전사·좌석 task 경로에서
+            // 같은 장애를 만나 중단될 것이므로, 여기서 막지 않고 크게 로그만 남긴다.
+            eprintln!(
+                "[debate {}] liveness 표식 발행 실패(계속 진행): {e}",
+                spec.id
+            );
+            None
+        }
+    };
+    // 표식 lease 연장 태스크(게이트 표식과 동일 주기). 만료 requeue 시 재claim으로 복구한다.
+    let extender = sentinel.clone().map(|sid| {
+        let store2 = store.clone();
+        let interval = std::time::Duration::from_secs(cfg.sentinel_extend_secs.max(1));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let sid2 = sid.clone();
+                let r = with_store(&store2, move |s| {
+                    s.extend_lease(&sid2, DEBATE_DRIVER_AGENT).or_else(|_| {
+                        s.try_claim(&sid2, Some(DEBATE_DRIVER_AGENT), Some(DEBATE_DRIVER_AGENT))
+                    })
+                })
+                .await;
+                if let Err(e) = r {
+                    eprintln!("[debate] liveness 표식 lease 연장 실패(무시): {e}");
+                }
+            }
+        })
+    });
+
+    // driver 패닉 시에도 연장 태스크가 남아 표식 lease를 영원히 연장하지 않게 Drop으로 abort한다
+    // (패닉이면 표식이 만료·격리되거나 재기동 sweep에 걸려 통지가 나가야 한다).
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    let _extender_guard = AbortOnDrop(extender);
+
+    run_discussion_inner(spec, store.clone(), writer, registry, control, cfg).await;
+
+    if let Some(sid) = sentinel {
+        // 정상 종료 마감은 canceled(인박스 무소음). 이미 terminal이면 무시한다.
+        let r = with_store(&store, move |s| s.try_cancel(&sid)).await;
+        if let Err(e) = r {
+            eprintln!("[debate] liveness 표식 마감 실패(무시): {e}");
+        }
+    }
+}
+
+/// 토론 driver 본체. 모든 종료 경로에서 레지스트리 점유를 해제한다(FinishGuard=패닉 포함).
+/// 전사 append 실패는 치명(전사가 정본)이라 토론을 중단한다.
+async fn run_discussion_inner(
     spec: DiscussionSpec,
     store: Arc<Mutex<SqliteStore>>,
     writer: Arc<dyn TranscriptWriter>,
@@ -1788,6 +1887,167 @@ mod tests {
             "게이트 task 무누수"
         );
         assert!(s.list_open_tasks_for("agent-a").unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn liveness_sentinel_spans_discussion_and_closes_silently() {
+        // 게이트 대기 중(라운드 task가 모두 terminal인 창)에도 liveness 표식이 열려 있어
+        // 재기동 sweep이 잡을 수 있어야 하고, 정상 종료 후에는 canceled로 조용히 닫힌다.
+        let store = Arc::new(Mutex::new(SqliteStore::open_memory().unwrap()));
+        let cap = Arc::new(CapturingWriter(Mutex::new(Vec::new())));
+        let writer: Arc<dyn TranscriptWriter> = cap.clone();
+        let registry = Arc::new(DiscussionRegistry::new());
+        let control = registry.try_begin("g7").unwrap();
+        let gate_cell = control.gate.clone();
+
+        let recv_a = Arc::new(Mutex::new(Vec::new()));
+        let seat_a = spawn_fake_seat(store.clone(), "agent-a", "A", recv_a.clone());
+        let saw_liveness = Arc::new(AtomicBool::new(false));
+        let saw2 = saw_liveness.clone();
+        let store2 = store.clone();
+        let gate2 = gate_cell.clone();
+        let registry2 = registry.clone();
+        // 관찰과 승인을 한 태스크에서 순서대로 수행한다(별도 approver와 경합하면 승인 후
+        // 관찰이 Waiting을 놓치는 레이스가 생긴다).
+        let checker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                let waiting = matches!(
+                    *gate2.lock().unwrap_or_else(|e| e.into_inner()),
+                    GateState::Waiting { .. }
+                );
+                if waiting {
+                    let has = {
+                        let s = store2.lock().unwrap_or_else(|e| e.into_inner());
+                        let open = s.list_open_tasks_for(DEBATE_DRIVER_AGENT).unwrap();
+                        open.iter().any(|t| {
+                            t.status_message
+                                .as_ref()
+                                .and_then(|m| m.parts.first())
+                                .and_then(|p| p.text.as_deref())
+                                .is_some_and(|txt| txt.contains("토론 진행 표식"))
+                        })
+                    };
+                    saw2.store(has, Ordering::Relaxed);
+                    registry2
+                        .continue_active("g7", None, false)
+                        .expect("continue_active");
+                    return;
+                }
+            }
+        });
+
+        let spec = DiscussionSpec {
+            id: "g7".to_string(),
+            topic: "liveness 테스트".to_string(),
+            seats: vec![seat("agent-a", "seat-a", None, false)],
+            rounds: 1,
+            gate: true,
+        };
+        run_discussion(
+            spec,
+            store.clone(),
+            writer,
+            registry.clone(),
+            control,
+            test_cfg(),
+        )
+        .await;
+        seat_a.abort();
+        checker.abort();
+
+        assert!(
+            saw_liveness.load(Ordering::Relaxed),
+            "게이트 대기 창에도 liveness 표식이 열려 있어야 함"
+        );
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            s.list_open_tasks_for(DEBATE_DRIVER_AGENT)
+                .unwrap()
+                .is_empty(),
+            "종료 후 열린 driver task 없음"
+        );
+        use crate::store::sqlite::ReplayLimit;
+        let canceled = s
+            .list_tasks_replay(Some("debate:g7"), None, &["canceled"], ReplayLimit::All)
+            .unwrap();
+        assert_eq!(
+            canceled.len(),
+            1,
+            "liveness 표식은 canceled로 마감: {canceled:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gate_sentinel_terminal_aborts_gate_wait() {
+        // 게이트 표식이 외부에서 terminal이 되면 driver가 무기한 대기하지 않고
+        // 게이트를 닫고 토론을 중단해야 한다(슬롯 점유 해소).
+        let store = Arc::new(Mutex::new(SqliteStore::open_memory().unwrap()));
+        let cap = Arc::new(CapturingWriter(Mutex::new(Vec::new())));
+        let writer: Arc<dyn TranscriptWriter> = cap.clone();
+        let registry = Arc::new(DiscussionRegistry::new());
+        let control = registry.try_begin("g8").unwrap();
+        let gate_cell = control.gate.clone();
+
+        let recv_a = Arc::new(Mutex::new(Vec::new()));
+        let seat_a = spawn_fake_seat(store.clone(), "agent-a", "A", recv_a.clone());
+        let store2 = store.clone();
+        let killer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                let waiting = matches!(
+                    *gate_cell.lock().unwrap_or_else(|e| e.into_inner()),
+                    GateState::Waiting { .. }
+                );
+                if waiting {
+                    let s = store2.lock().unwrap_or_else(|e| e.into_inner());
+                    for t in s.list_open_tasks_for(DEBATE_DRIVER_AGENT).unwrap() {
+                        let is_gate_sentinel = t
+                            .status_message
+                            .as_ref()
+                            .and_then(|m| m.parts.first())
+                            .and_then(|p| p.text.as_deref())
+                            .is_some_and(|txt| txt.contains("게이트 대기 표식"));
+                        if is_gate_sentinel {
+                            s.try_cancel(&t.id).expect("게이트 표식 취소");
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        let spec = DiscussionSpec {
+            id: "g8".to_string(),
+            topic: "게이트 표식 종료 테스트".to_string(),
+            seats: vec![seat("agent-a", "seat-a", None, false)],
+            rounds: 2,
+            gate: true,
+        };
+        // 무기한 대기가 아니라 유한 시간 안에 끝나야 한다.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_discussion(
+                spec,
+                store.clone(),
+                writer,
+                registry.clone(),
+                control,
+                test_cfg(),
+            ),
+        )
+        .await
+        .expect("게이트 표식 terminal 시 토론이 종료돼야 함");
+        seat_a.abort();
+        killer.abort();
+
+        assert_eq!(recv_a.lock().unwrap().len(), 1, "라운드 2 미발행");
+        let rows = cap.0.lock().unwrap();
+        assert!(
+            rows.iter().any(|(_, _, c)| c.contains("게이트 표식")),
+            "중단 사유 전사 기록: {rows:?}"
+        );
+        assert!(registry.active_id().is_none(), "점유 해제");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

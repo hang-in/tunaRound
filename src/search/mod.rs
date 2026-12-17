@@ -1,5 +1,9 @@
 // 검색 레이어: 한국어 형태소 토크나이저(추후 FTS·벡터·하이브리드).
 
+/// FTS 색인 텍스트 형식 버전. 색인 레이아웃(형태소+raw join 규칙 등)이 바뀌면 올린다.
+/// DB config에 기록돼 옛 형식 색인과 새 질의가 어긋나는 상황을 감지하는 데 쓴다.
+pub const FTS_FORMAT_VERSION: &str = "1";
+
 /// 공백·ASCII구두점 분리, 소문자, 1글자 제외.
 pub fn tokenize_fallback(text: &str) -> Vec<String> {
     text.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())

@@ -18,6 +18,9 @@ pub struct RunInput {
     /// 이 턴이 pull 모드(포인터 프롬프트 + 에이전트가 MCP로 전사 당김)인지.
     /// codex는 pull+ReadOnly일 때 샌드박스를 풀어 MCP 승인을 통과시키므로 러너가 알아야 한다.
     pub pull: bool,
+    /// 외부 취소 신호. 워커가 lease 상실·task 취소를 감지하면 세우고, 자식 프로세스
+    /// 러너(claude/codex/opencode)의 watchdog가 프로세스 그룹을 kill한다. None이면 취소 없음.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 말하기 턴(읽기 전용) vs 사람이 지목한 쓰기 턴. 쓰기 하드 분리.
@@ -43,6 +46,9 @@ pub enum RunError {
     Empty(String),
     Agent(String),
     Timeout(String),
+    /// 외부 취소 신호로 실행이 중단됨(lease 상실·task 취소 전파). 실패 보고 대상이 아니라
+    /// 소유권이 이미 떠난 실행이라 호출자가 complete/fail 보고를 생략해야 한다.
+    Canceled(String),
 }
 
 /// 엔진 경계. 오케스트레이터는 concrete 엔진이 아니라 이 trait에 의존한다.

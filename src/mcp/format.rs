@@ -124,6 +124,7 @@ pub(crate) fn format_open_tasks(
         .iter()
         .map(|t| PollTaskDto {
             id: t.id.clone(),
+            from_agent: t.from_agent.clone(),
             state: t.state.as_str().to_string(),
             context_id: t
                 .context_id
@@ -153,8 +154,12 @@ pub(crate) fn claim_task_text(
     if store.get_task(task_id)?.is_none() {
         return Err(format!("task 없음: task_id={task_id}"));
     }
-    store.try_claim(task_id, agent, runner)?;
-    Ok(format!("착수됨: task_id={task_id} state=working"))
+    let generation = store.try_claim_gen(task_id, agent, runner)?;
+    // generation은 fencing token이다. complete/fail/extend에 그대로 돌려주면 재claim 뒤
+    // 되살아난 이전 실행과 구분된다(워커가 응답에서 파싱해 보관한다).
+    Ok(format!(
+        "착수됨: task_id={task_id} state=working claim_generation={generation}"
+    ))
 }
 
 /// complete_task 순수 로직: result 텍스트를 단일 Artifact로 감싸 completed로 마감한다. 대상 task가
@@ -167,6 +172,7 @@ pub(crate) fn complete_task_text(
     task_id: &str,
     result: &str,
     agent: Option<&str>,
+    generation: Option<i64>,
 ) -> Result<String, String> {
     if store.get_task(task_id)?.is_none() {
         return Err(format!("task 없음: task_id={task_id}"));
@@ -180,7 +186,7 @@ pub(crate) fn complete_task_text(
             ..Default::default()
         }],
     }];
-    store.try_complete(task_id, &artifacts, agent)?;
+    store.try_complete_gen(task_id, &artifacts, agent, generation)?;
     Ok(format!("완료됨: task_id={task_id} state=completed"))
 }
 
@@ -193,6 +199,7 @@ pub(crate) fn fail_task_text(
     task_id: &str,
     reason: &str,
     agent: Option<&str>,
+    generation: Option<i64>,
 ) -> Result<String, String> {
     if store.get_task(task_id)?.is_none() {
         return Err(format!("task 없음: task_id={task_id}"));
@@ -208,7 +215,7 @@ pub(crate) fn fail_task_text(
         task_id: None,
         context_id: None,
     };
-    store.try_fail(task_id, Some(&message), agent)?;
+    store.try_fail_gen(task_id, Some(&message), agent, generation)?;
     Ok(format!("실패 처리됨: task_id={task_id} state=failed"))
 }
 
@@ -219,8 +226,9 @@ pub(crate) fn extend_lease_text(
     store: &SqliteStore,
     task_id: &str,
     agent: &str,
+    generation: Option<i64>,
 ) -> Result<String, String> {
-    store.extend_lease(task_id, agent)?;
+    store.extend_lease_gen(task_id, agent, generation)?;
     Ok(format!("lease 연장됨: task_id={task_id} agent={agent}"))
 }
 
@@ -661,7 +669,7 @@ mod tests {
         // 이미 completed(종료)면 canceled로 덮어쓰지 못한다(R2 - 종료 상태 보호).
         seed_task(&store, "t1", "win", "mac", "2026-07-02 09:00:00");
         claim_task_text(&store, "t1", None, None).unwrap();
-        complete_task_text(&store, "t1", "결과", None).unwrap();
+        complete_task_text(&store, "t1", "결과", None, None).unwrap();
         assert!(
             cancel_task_text(&store, "t1", None).is_err(),
             "completed는 취소 불가(R2)"
@@ -678,11 +686,11 @@ mod tests {
         seed_task(&store, "t1", "win", "mac", "2026-07-02 09:00:00");
         // claim 전에는 working이 아니라 연장 불가.
         assert!(
-            extend_lease_text(&store, "t1", "worker-a").is_err(),
+            extend_lease_text(&store, "t1", "worker-a", None).is_err(),
             "claim 전 연장 불가"
         );
         claim_task_text(&store, "t1", Some("worker-a"), None).unwrap();
-        let text = extend_lease_text(&store, "t1", "worker-a").unwrap();
+        let text = extend_lease_text(&store, "t1", "worker-a", None).unwrap();
         assert!(text.contains("lease 연장됨"), "응답 불일치: {text}");
     }
 
@@ -692,7 +700,7 @@ mod tests {
         seed_task(&store, "t1", "win", "mac", "2026-07-02 09:00:00");
         // R2: try_complete는 working 상태에서만 성공하므로, 먼저 claim해 착수 상태로 만든다.
         claim_task_text(&store, "t1", None, None).unwrap();
-        let text = complete_task_text(&store, "t1", "작업 결과", None).unwrap();
+        let text = complete_task_text(&store, "t1", "작업 결과", None, None).unwrap();
         assert!(text.contains("state=completed"), "응답 불일치: {text}");
         let reloaded = store.get_task("t1").unwrap().unwrap();
         assert_eq!(reloaded.state, TaskState::Completed);
@@ -706,7 +714,7 @@ mod tests {
     #[test]
     fn complete_task_text_missing_task_is_err() {
         let store = SqliteStore::open_memory().unwrap();
-        let err = complete_task_text(&store, "nope", "결과", None).unwrap_err();
+        let err = complete_task_text(&store, "nope", "결과", None, None).unwrap_err();
         assert!(err.contains("nope"), "에러 메시지에 task_id 없음: {err}");
     }
 
@@ -714,7 +722,7 @@ mod tests {
     fn fail_task_text_sets_failed_with_reason() {
         let store = SqliteStore::open_memory().unwrap();
         seed_task(&store, "t1", "win", "mac", "2026-07-02 09:00:00");
-        let text = fail_task_text(&store, "t1", "러너 타임아웃", None).unwrap();
+        let text = fail_task_text(&store, "t1", "러너 타임아웃", None, None).unwrap();
         assert!(text.contains("state=failed"), "응답 불일치: {text}");
         let reloaded = store.get_task("t1").unwrap().unwrap();
         assert_eq!(reloaded.state, TaskState::Failed);
@@ -731,7 +739,7 @@ mod tests {
     #[test]
     fn fail_task_text_missing_task_is_err() {
         let store = SqliteStore::open_memory().unwrap();
-        let err = fail_task_text(&store, "nope", "사유", None).unwrap_err();
+        let err = fail_task_text(&store, "nope", "사유", None, None).unwrap_err();
         assert!(err.contains("nope"), "에러 메시지에 task_id 없음: {err}");
     }
 
@@ -997,7 +1005,7 @@ mod tests {
         seed_task(&store, "t1", "win", "mac", "2026-07-02 09:00:00");
         // R2: try_complete는 working 상태에서만 성공하므로, 먼저 claim해 착수 상태로 만든다.
         claim_task_text(&store, "t1", None, None).unwrap();
-        complete_task_text(&store, "t1", "작업 결과 요약", None).unwrap();
+        complete_task_text(&store, "t1", "작업 결과 요약", None, None).unwrap();
         let text = get_task_text(&store, "t1").unwrap();
         assert!(text.contains("state=completed"), "state 누락: {text}");
         assert!(

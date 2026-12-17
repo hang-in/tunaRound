@@ -1,26 +1,144 @@
 // 에이전트 자식 프로세스를 idle watchdog와 함께 구동하고 stdout를 수집하는 공유 실행 헬퍼.
 
 use super::RunError;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-/// 한 자식 프로세스 실행 명세. argv·stdin·작업디렉토리·idle 타임아웃·로그 라벨.
+/// 러너 총 실행시간 기본 상한. 근거: 워커 lease 연장 상한이 36회 x 5분 = 3시간
+/// (worker/run_loop.rs MAX_LEASE_EXTENSIONS)이라, 그보다 오래 도는 러너는 어차피 lease를
+/// 잃고 requeue 대상이 된다. 총 상한을 같은 3시간으로 맞춰 "주기적으로 출력만 하면 영원히
+/// 도는" 러너를 lease 예산 안에서 끊는다(idle 600초와 별개 축).
+pub(crate) const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// stdout 누적 기본 상한(바이트). stream-json/JSONL 한 턴 출력은 통상 수백 KB 이하이고
+/// 토론 발언 상한은 4000자다. 8MiB는 장기 코딩 턴의 도구 이벤트까지 넉넉히 수용하면서
+/// 폭주 출력이 워커 메모리를 무한히 먹는 것을 막는 값이다. 초과 시 절단이 아니라 kill+에러다
+/// (잘린 stream-json은 result 라인을 잃어 부분 성공으로 위장될 수 있기 때문).
+pub(crate) const DEFAULT_MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// stderr 보관 상한(바이트). stderr는 실패 사유 표시용이라 앞부분이면 충분하다. 초과분은
+/// 버리되 배수는 계속해 pipe 역압 데드락을 막는다.
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+
+/// 자식 프로세스에 부모 환경에서 물려줄 변수 allowlist. env_clear 후 이 목록만 복사한다.
+/// TUNA_BROKER_TOKEN 등 브로커 비밀과 무관한 자격증명은 차단하고, 실행에 필요한
+/// PATH/HOME/로케일/임시디렉토리와 에이전트 자신의 설정 위치·제공자 키만 남긴다.
+/// 제공자 키(ANTHROPIC_API_KEY 등)는 에이전트 본인이 API 호출에 쓰는 자격증명이라
+/// 차단하면 키 인증 구성이 깨진다. 프록시 변수(HTTP_PROXY 등)는 자격증명을 품을 수 있어
+/// 의도적으로 제외한다(필요해지면 명시 주입 경로로 다룬다).
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    // Windows 실행에 필요한 시스템 변수.
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    // Windows 시스템/셸이 참조하는 나머지 표준 변수(node/npm 셰임·에이전트 CLI 포함).
+    "SystemDrive",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "ProgramData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "OS",
+    "PSModulePath",
+    "PROCESSOR_ARCHITEW6432",
+];
+
+/// 부모 환경 목록에서 allowlist에 든 변수만 골라낸다(순수 함수, 테스트 대상).
+/// Windows 환경변수 이름은 대소문자 무구분이고 실제 표기는 Path/ComSpec/windir처럼
+/// 네이티브 케이싱이라, 정확 매칭이면 자식이 PATH를 잃는다. 대소문자 무시로 비교한다
+/// (Unix에서 소문자 path까지 허용되지만, 부모가 그 이름을 쓴 경우의 의도된 상속이다).
+fn is_allowed_env(key: &str) -> bool {
+    ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(key))
+}
+
+#[cfg(test)]
+fn filter_env<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| is_allowed_env(k))
+        .collect()
+}
+
+/// 한 자식 프로세스 실행 명세. argv·stdin·작업디렉토리·타임아웃·상한·로그 라벨.
 pub(crate) struct ExecSpec {
     pub bin: String,
     pub args: Vec<String>,
     pub cwd: Option<String>,
     pub stdin: Option<String>,
     pub idle_timeout: Duration,
+    /// 총 실행시간 상한(출력 유무 무관). 초과 시 프로세스 그룹 kill + Timeout.
+    pub total_timeout: Duration,
+    /// stdout 누적 바이트 상한. 초과 시 프로세스 그룹 kill + Io 에러.
+    pub max_stdout_bytes: usize,
+    /// 외부 취소 신호(워커가 lease 상실·task 취소를 감지하면 세운다). 세워지면 watchdog가
+    /// 프로세스 그룹을 kill하고 Canceled를 반환한다.
+    pub cancel: Option<Arc<AtomicBool>>,
     pub label: String,
-    /// 자식에 추가로 주입할 환경변수(key, value). 비면 부모 환경만 상속.
-    /// codex bearer_token_env_var처럼 인자에 비밀을 노출하지 않고 토큰을 넘길 때 사용.
+    /// 자식에 추가로 주입할 환경변수(key, value). 부모 환경은 env_clear + allowlist만
+    /// 상속하므로, 비밀은 이 경로로만 명시 주입한다(codex/claude bearer 토큰 등).
     pub env: Vec<(String, String)>,
+}
+
+impl Default for ExecSpec {
+    fn default() -> Self {
+        Self {
+            bin: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            stdin: None,
+            idle_timeout: Duration::from_secs(600),
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
+            max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+            cancel: None,
+            label: String::new(),
+            env: Vec::new(),
+        }
+    }
 }
 
 /// watchdog에 함수 scope 종료를 알려 trailing-kill race(이미 reap된 PID에 kill 송출)를 막는 RAII 가드.
@@ -69,11 +187,31 @@ fn resolve_bin(bin: &str) -> String {
     }
 }
 
-/// 자식을 spawn해 idle watchdog로 감시하며 stdout를 라인 단위로 수집한다.
-/// 무출력이 idle_timeout을 넘으면 자식을 kill하고 `RunError::Timeout`. 성공 시 stdout 수집본을 돌려준다.
+/// watchdog가 자식을 강제 종료한 사유. 0=없음, 1=idle, 2=총시간, 3=외부 취소.
+const KILL_NONE: u8 = 0;
+const KILL_IDLE: u8 = 1;
+const KILL_TOTAL: u8 = 2;
+const KILL_CANCEL: u8 = 3;
+
+/// 자식을 spawn해 watchdog로 감시하며 stdout를 수집한다.
+/// 무출력 idle_timeout 초과, 총 실행시간 total_timeout 초과, 외부 취소 신호 중 먼저 닿는
+/// 조건에서 프로세스 그룹 전체를 kill한다. stdout 누적은 max_stdout_bytes를 넘으면 kill하고
+/// 에러를 반환한다. 자식 환경은 env_clear + allowlist + 명시 주입(spec.env)만으로 구성한다.
 pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
     let mut cmd = Command::new(resolve_bin(&spec.bin));
     cmd.args(&spec.args);
+    // 부모 환경 전체 상속을 끊는다: 브로커 토큰 등 비밀이 에이전트 자식까지 내려가지 않게
+    // allowlist만 복사하고, 필요한 비밀은 spec.env로 명시 주입한 것만 더한다.
+    cmd.env_clear();
+    // vars()는 비-UTF8 환경변수가 하나라도 있으면 패닉한다(Windows UTF-16 환경에서 가능).
+    // vars_os로 읽어 이름이 UTF-8인 allowlist 변수만 값은 OsString 그대로 복사한다.
+    for (k, v) in std::env::vars_os() {
+        if let Some(key) = k.to_str()
+            && is_allowed_env(key)
+        {
+            cmd.env(k, v);
+        }
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -90,6 +228,7 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
     #[cfg(unix)]
     cmd.process_group(0);
 
+    let started = Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| RunError::Spawn(format!("{} spawn 실패 ({}): {e}", spec.label, spec.bin)))?;
@@ -107,25 +246,48 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
         None
     };
 
-    // stderr 동시 배수(pipe-buffer 데드락 회피).
+    // stderr 동시 배수(pipe-buffer 데드락 회피). 보관은 MAX_STDERR_BYTES까지만 하고
+    // 초과분은 버리면서 배수를 계속한다(폭주 stderr가 메모리를 먹지 않게).
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = pipe.read_to_string(&mut s);
+            let mut kept: Vec<u8> = Vec::new();
+            let mut truncated = false;
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+                        if room >= n {
+                            kept.extend_from_slice(&buf[..n]);
+                        } else {
+                            kept.extend_from_slice(&buf[..room]);
+                            truncated = true;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut s = String::from_utf8_lossy(&kept).into_owned();
+            if truncated {
+                s.push_str("\n[stderr 상한 초과로 절단됨]");
+            }
             s
         })
     });
 
-    // idle watchdog: 활동 타이머 + 폴링 스레드.
+    // watchdog: idle(무출력)·총시간·외부 취소를 한 폴링 스레드가 본다.
     let last_activity = Arc::new(Mutex::new(Instant::now()));
-    let timed_out = Arc::new(AtomicBool::new(false));
+    let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
     let watchdog_done = Arc::new(AtomicBool::new(false));
     let pid = child.id();
     let idle_timeout = spec.idle_timeout;
-    let tick = poll_interval(idle_timeout);
+    let total_timeout = spec.total_timeout;
+    let cancel = spec.cancel.clone();
+    let tick = poll_interval(idle_timeout.min(total_timeout));
     {
         let last_act = Arc::clone(&last_activity);
-        let timed_out_w = Arc::clone(&timed_out);
+        let reason_w = Arc::clone(&kill_reason);
         let done = Arc::clone(&watchdog_done);
         std::thread::spawn(move || {
             loop {
@@ -133,9 +295,17 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
                 if done.load(Ordering::SeqCst) {
                     return;
                 }
-                let elapsed = last_act.lock().map(|g| g.elapsed()).unwrap_or_default();
-                if elapsed > idle_timeout {
-                    timed_out_w.store(true, Ordering::SeqCst);
+                let reason = if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    KILL_CANCEL
+                } else if started.elapsed() > total_timeout {
+                    KILL_TOTAL
+                } else if last_act.lock().map(|g| g.elapsed()).unwrap_or_default() > idle_timeout {
+                    KILL_IDLE
+                } else {
+                    KILL_NONE
+                };
+                if reason != KILL_NONE {
+                    reason_w.store(reason, Ordering::SeqCst);
                     kill_pid(pid);
                     return;
                 }
@@ -144,19 +314,27 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
     }
     let _guard = WatchdogGuard(Arc::clone(&watchdog_done));
 
-    // stdout 라인 단위 읽기, 매 라인마다 활동 타이머 리셋.
-    let mut collected = String::new();
+    // stdout 청크 단위 읽기. 매 청크마다 활동 타이머를 리셋하고, 누적 상한을 넘으면
+    // 프로세스 그룹을 kill한 뒤 에러로 분류한다(절단본을 성공으로 위장하지 않음).
+    let mut collected: Vec<u8> = Vec::new();
     let mut stdout_err: Option<RunError> = None;
-    if let Some(pipe) = child.stdout.take() {
-        let reader = BufReader::new(pipe);
-        for line in reader.lines() {
-            match line {
-                Ok(l) => {
+    if let Some(mut pipe) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
                     if let Ok(mut g) = last_activity.lock() {
                         *g = Instant::now();
                     }
-                    collected.push_str(&l);
-                    collected.push('\n');
+                    if collected.len() + n > spec.max_stdout_bytes {
+                        stdout_err = Some(RunError::Io(format!(
+                            "{} stdout 누적 상한 {}바이트 초과로 종료했습니다.",
+                            spec.label, spec.max_stdout_bytes
+                        )));
+                        break;
+                    }
+                    collected.extend_from_slice(&buf[..n]);
                 }
                 Err(e) => {
                     stdout_err = Some(RunError::Io(format!(
@@ -168,8 +346,8 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
             }
         }
     }
-    // 라인 읽기 에러(비-UTF-8 등)로 조기 이탈하는 경로: 기존엔 여기서 `?`로 즉시 반환해 자식이
-    // kill/wait 없이 방치됐다(WatchdogGuard가 done=true로 무장해제되어 watchdog도 더 이상 안 죽임).
+    // 읽기 에러·상한 초과로 조기 이탈하는 경로: 자식을 kill/wait 없이 방치하면
+    // WatchdogGuard가 done=true로 무장해제되어 watchdog도 더 이상 안 죽인다.
     // 타임아웃 경로와 동일하게 트리를 정리한 뒤 에러를 반환한다.
     if let Some(err) = stdout_err {
         kill_pid(pid);
@@ -194,14 +372,30 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
         None => Ok(()),
     };
 
-    // 타임아웃을 종료 코드 검사보다 먼저 본다(kill된 자식은 비정상 종료라 Spawn으로 오분류될 수 있음.
-    // 이때 쓰기 실패는 kill의 부수 결과라 근본 원인인 Timeout이 이긴다).
-    if timed_out.load(Ordering::SeqCst) {
-        return Err(RunError::Timeout(format!(
-            "{} 타임아웃: {}s 무출력으로 watchdog가 종료했습니다.",
-            spec.label,
-            idle_timeout.as_secs()
-        )));
+    // watchdog 종료 사유를 종료 코드 검사보다 먼저 본다(kill된 자식은 비정상 종료라
+    // Spawn으로 오분류될 수 있음. 이때 쓰기 실패는 kill의 부수 결과라 근본 원인이 이긴다).
+    match kill_reason.load(Ordering::SeqCst) {
+        KILL_CANCEL => {
+            return Err(RunError::Canceled(format!(
+                "{} 실행이 외부 취소 신호로 종료됐습니다(lease 상실 또는 task 취소).",
+                spec.label
+            )));
+        }
+        KILL_TOTAL => {
+            return Err(RunError::Timeout(format!(
+                "{} 총 실행시간 상한 {}s 초과로 watchdog가 종료했습니다.",
+                spec.label,
+                total_timeout.as_secs()
+            )));
+        }
+        KILL_IDLE => {
+            return Err(RunError::Timeout(format!(
+                "{} 타임아웃: {}s 무출력으로 watchdog가 종료했습니다.",
+                spec.label,
+                idle_timeout.as_secs()
+            )));
+        }
+        _ => {}
     }
     if !status.success() {
         // 쓰기 실패 + 자식 비정상 종료 = 입력이 통째/부분 유실된 실행(#138 A-2). exit 코드보다
@@ -228,12 +422,15 @@ pub(crate) fn run_with_watchdog(spec: &ExecSpec) -> Result<String, RunError> {
     }
     // 자식이 stdin을 다 읽지 않고 정상 종료(exit 0 + 유효 출력)하는 러너의 파이프 파손(EPIPE류)은
     // 실패가 아니다(#138 A-2 뉘앙스) - 성공 경로에서는 쓰기 실패를 무시한다.
-    Ok(collected)
+    // 비-UTF-8 stdout은 기존 lines() 경로와 동일하게 Io 에러로 분류한다.
+    String::from_utf8(collected)
+        .map_err(|e| RunError::Io(format!("{} stdout이 UTF-8이 아닙니다: {e}", spec.label)))
 }
 
-/// idle_timeout에 맞춘 watchdog 폴링 간격. 짧은 타임아웃(테스트)에도 제때 발화하도록 비례 + 캡(20ms~30s).
-fn poll_interval(idle_timeout: Duration) -> Duration {
-    (idle_timeout / 5).clamp(Duration::from_millis(20), Duration::from_secs(30))
+/// watchdog 폴링 간격. 짧은 타임아웃(테스트)에도 제때 발화하도록 비례하되, 외부 취소 신호
+/// 반응성이 30초까지 늦지 않도록 상한을 1초로 둔다(폴링 스레드 1개의 초당 1회 기상은 무시 가능).
+fn poll_interval(timeout: Duration) -> Duration {
+    (timeout / 5).clamp(Duration::from_millis(20), Duration::from_secs(1))
 }
 
 /// 자식 PID를 루트로 하는 프로세스 트리를 best-effort로 강제 종료한다.
@@ -271,7 +468,7 @@ mod tests {
             stdin: None,
             idle_timeout: Duration::from_millis(idle_ms),
             label: "test".into(),
-            env: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -405,6 +602,115 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!still_alive, "spawned child {child_pid} survived timeout");
+    }
+
+    #[test]
+    fn env_filter_drops_broker_secret_keeps_path_home() {
+        let vars = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/x".to_string()),
+            ("TUNA_BROKER_TOKEN".to_string(), "secret".to_string()),
+            ("TUNAROUND_TOKEN".to_string(), "secret2".to_string()),
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "secret3".to_string()),
+            (
+                "HTTP_PROXY".to_string(),
+                "http://user:pass@proxy".to_string(),
+            ),
+        ];
+        let kept: Vec<String> = filter_env(vars).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, vec!["PATH".to_string(), "HOME".to_string()]);
+    }
+
+    #[test]
+    fn env_filter_keeps_windows_native_casing() {
+        // Windows 네이티브 표기(Path/ComSpec/windir)가 정확 매칭에서 탈락해
+        // 자식이 PATH를 잃던 회귀 방지.
+        let vars = vec![
+            ("Path".to_string(), "C:\\Windows\\System32".to_string()),
+            (
+                "ComSpec".to_string(),
+                "C:\\Windows\\System32\\cmd.exe".to_string(),
+            ),
+            ("windir".to_string(), "C:\\Windows".to_string()),
+            ("TUNA_BROKER_TOKEN".to_string(), "secret".to_string()),
+        ];
+        let kept: Vec<String> = filter_env(vars).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            kept,
+            vec![
+                "Path".to_string(),
+                "ComSpec".to_string(),
+                "windir".to_string()
+            ]
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn total_timeout_kills_periodically_outputting_child() {
+        // idle은 넉넉하지만(계속 출력) 총시간 상한에 걸려야 한다.
+        let mut spec = spec_from(
+            "sh",
+            &["-c", "while true; do echo tick; sleep 0.05; done"],
+            60_000,
+        );
+        spec.total_timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        match run_with_watchdog(&spec) {
+            Err(RunError::Timeout(msg)) => assert!(msg.contains("총 실행시간"), "{msg}"),
+            other => panic!("총시간 Timeout이어야 함: {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "prompt kill");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn cancel_signal_kills_child_and_reports_canceled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut spec = spec_idle_no_output(60_000);
+        spec.cancel = Some(cancel.clone());
+        let setter = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        match run_with_watchdog(&spec) {
+            Err(RunError::Canceled(_)) => {}
+            other => panic!("Canceled여야 함: {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "prompt kill");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stdout_cap_kills_flooding_child() {
+        let mut spec = spec_from(
+            "sh",
+            &["-c", "while true; do printf '0123456789abcdef\\n'; done"],
+            60_000,
+        );
+        spec.max_stdout_bytes = 64 * 1024;
+        match run_with_watchdog(&spec) {
+            Err(RunError::Io(msg)) => assert!(msg.contains("상한"), "{msg}"),
+            other => panic!("상한 초과 Io여야 함: {other:?}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stderr_flood_is_drained_and_truncated_not_deadlocked() {
+        // stderr를 상한(256KiB)보다 많이 쏟고 정상 종료: 배수가 계속돼 데드락 없이 성공해야 한다.
+        let spec = spec_from(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do printf '0123456789abcdef0123456789abcdef\\n' >&2; i=$((i+1)); done; echo done",
+            ],
+            60_000,
+        );
+        let out = run_with_watchdog(&spec).expect("stderr 폭주에도 정상 종료");
+        assert!(out.contains("done"));
     }
 
     #[cfg(windows)]

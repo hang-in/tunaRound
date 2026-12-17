@@ -3,10 +3,12 @@
 /// task id의 고정 길이(SqliteStore::new_task_id = lower(hex(randomblob(16))) = 32 hex chars).
 const ID_LEN: usize = 32;
 
-/// poll_tasks 텍스트 한 블록에서 뽑아낸 필드(from_agent는 워커 루프에 불필요해 생략).
+/// poll_tasks 텍스트 한 블록에서 뽑아낸 필드.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedTask {
     pub id: String,
+    /// 발신자 id(자기신고 값, 구 브로커 응답에서는 빈 문자열일 수 있다).
+    pub from_agent: String,
     pub state: String,
     /// A2A context_id(프로젝트별 라우팅 키). poll에 `ctx=-`이거나 없으면 None.
     pub context_id: Option<String>,
@@ -83,6 +85,7 @@ pub fn parse_open_tasks(poll_text: &str) -> Vec<ParsedTask> {
                 }
                 Some(ParsedTask {
                     id: d.id,
+                    from_agent: d.from_agent,
                     state: d.state,
                     context_id: d.context_id,
                     msg: d.msg,
@@ -146,6 +149,7 @@ pub fn parse_open_tasks(poll_text: &str) -> Vec<ParsedTask> {
         let id = block[1..1 + ID_LEN].to_string();
         tasks.push(ParsedTask {
             id,
+            from_agent: after_bracket[..state_pos].to_string(),
             state,
             context_id,
             msg,

@@ -228,7 +228,7 @@ pub(super) async fn dashboard_health_handler(
     }
 }
 
-/// presence 타임라인 조회 상한(무인증 원격 관전자도 붙는 엔드포인트라 방어적 상한). limit 파라미터는
+/// presence 타임라인 조회 상한(인증된 관전자도 과도하게 붙을 수 있는 엔드포인트라 방어적 상한). limit 파라미터는
 /// 이 값으로 클램프된다(health의 DASHBOARD_REPLAY_MAX와 같은 방어 원칙).
 #[cfg(feature = "serve")]
 pub(super) const PRESENCE_TIMELINE_MAX: usize = 500;
@@ -340,7 +340,7 @@ pub(super) async fn dashboard_search_handler(
     // retrieve는 store 락 + FTS를 도는 동기 작업이라 spawn_blocking으로 감싼다. 검색 실패(진짜 DB 장애·
     // spawn 패닉)는 "결과 없음"으로 위장하지 않고 500으로 표면화한다(헬스 핸들러와 같은 원칙).
     // 위임 이력 검색은 P6a가 색인한 a2a 화자(`a2a/<agent>`)만 노출한다 - 같은 브로커 DB에 섞인 비-a2a
-    // 세션버스 전사(post_turn)까지 무인증 대시보드로 새지 않게(적대적 리뷰). 비-a2a 희석 대비 over-fetch.
+    // 세션버스 전사(post_turn)까지 대시보드 검색으로 새지 않게(적대적 리뷰). 비-a2a 희석 대비 over-fetch.
     let q2 = query.clone();
     match tokio::task::spawn_blocking(move || retriever.retrieve(&q2, 60)).await {
         Ok(Ok(utterances)) => {

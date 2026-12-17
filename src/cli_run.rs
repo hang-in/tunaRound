@@ -4,43 +4,65 @@ use tunaround::orchestrator::{MapRegistry, Participant};
 use tunaround::runner::claude::ClaudeRunner;
 use tunaround::runner::codex::CodexRunner;
 
+/// 토크나이저 closure와 실제 백엔드 이름 묶음. 백엔드 이름은 인덱스 정체성 기록에 쓴다.
+#[cfg(feature = "sqlite")]
+pub(crate) type TokenizerWithBackend = (Box<dyn Fn(&str) -> String + Send + Sync>, &'static str);
+
 /// 색인용 FTS 토크나이저 closure(fts_index: 형태소+raw). indexer/writer/reindex 공용.
 #[cfg(feature = "sqlite")]
-pub(crate) fn build_index_tokenizer(ctx: &str) -> Box<dyn Fn(&str) -> String + Send + Sync> {
+pub(crate) fn build_index_tokenizer(ctx: &str) -> TokenizerWithBackend {
     #[cfg(feature = "morphology")]
     {
         match tunaround::search::tokenizer::create_tokenizer("kiwi") {
-            Ok(t) => Box::new(move |s: &str| t.fts_index(s)),
+            Ok(t) => {
+                let backend = t.backend_name();
+                (Box::new(move |s: &str| t.fts_index(s)), backend)
+            }
             Err(e) => {
                 eprintln!("[{ctx}] 색인 토크나이저 실패, 폴백: {e}");
-                Box::new(|s: &str| tunaround::search::fallback_fts_index(s))
+                (
+                    Box::new(|s: &str| tunaround::search::fallback_fts_index(s)),
+                    "simple",
+                )
             }
         }
     }
     #[cfg(not(feature = "morphology"))]
     {
         let _ = ctx;
-        Box::new(|s: &str| tunaround::search::fallback_fts_index(s))
+        (
+            Box::new(|s: &str| tunaround::search::fallback_fts_index(s)),
+            "simple",
+        )
     }
 }
 
 /// 질의용 FTS 토크나이저 closure(fts_query: prefix). retriever/mcp-search/코어 공용.
 #[cfg(feature = "sqlite")]
-pub(crate) fn build_query_tokenizer(ctx: &str) -> Box<dyn Fn(&str) -> String + Send + Sync> {
+pub(crate) fn build_query_tokenizer(ctx: &str) -> TokenizerWithBackend {
     #[cfg(feature = "morphology")]
     {
         match tunaround::search::tokenizer::create_tokenizer("kiwi") {
-            Ok(t) => Box::new(move |s: &str| t.fts_query(s)),
+            Ok(t) => {
+                let backend = t.backend_name();
+                (Box::new(move |s: &str| t.fts_query(s)), backend)
+            }
             Err(e) => {
                 eprintln!("[{ctx}] 토크나이저 실패, 폴백: {e}");
-                Box::new(|s: &str| tunaround::search::fallback_fts_query(s))
+                (
+                    Box::new(|s: &str| tunaround::search::fallback_fts_query(s)),
+                    "simple",
+                )
             }
         }
     }
     #[cfg(not(feature = "morphology"))]
     {
         let _ = ctx;
-        Box::new(|s: &str| tunaround::search::fallback_fts_query(s))
+        (
+            Box::new(|s: &str| tunaround::search::fallback_fts_query(s)),
+            "simple",
+        )
     }
 }
 
@@ -95,8 +117,10 @@ pub(crate) fn build_http_mcp_backends(ctx: &str, db_str: &str) -> HttpMcpBackend
         }
     };
     // 질의용 토크나이저(fts_query: prefix) + 벡터 임베더.
-    let tok = build_query_tokenizer(ctx);
+    let (tok, backend) = build_query_tokenizer(ctx);
     let emb = build_embedder();
+    let identity = tunaround::store::index_identity::IndexIdentity::for_tokenizer(backend)
+        .with_embedder(emb.as_deref());
     let store2 = match tunaround::store::sqlite::SqliteStore::open(db_str) {
         Ok(s) => s,
         Err(e) => {
@@ -118,16 +142,18 @@ pub(crate) fn build_http_mcp_backends(ctx: &str, db_str: &str) -> HttpMcpBackend
             std::process::exit(1);
         }
     };
-    let retriever = tunaround::store::retriever::SqliteRetriever::new(store, tok, emb);
+    let retriever = tunaround::store::retriever::SqliteRetriever::new(store, tok, emb)
+        .with_index_identity(identity);
     let retriever_arc = std::sync::Arc::new(retriever)
         as std::sync::Arc<dyn tunaround::orchestrator::ContextRetriever>;
     let transcript_reader = tunaround::store::retriever::SqliteTranscriptReader::new(store2);
     let reader_arc: Option<std::sync::Arc<dyn tunaround::orchestrator::TranscriptReader>> =
         Some(std::sync::Arc::new(transcript_reader));
-    let writer = tunaround::store::retriever::SqliteTranscriptWriter::new(
-        store3,
-        build_index_tokenizer(ctx),
-    );
+    let (index_tok, index_backend) = build_index_tokenizer(ctx);
+    let writer = tunaround::store::retriever::SqliteTranscriptWriter::new(store3, index_tok)
+        .with_index_identity(
+            tunaround::store::index_identity::IndexIdentity::for_tokenizer(index_backend),
+        );
     let writer_arc = std::sync::Arc::new(writer)
         as std::sync::Arc<dyn tunaround::orchestrator::TranscriptWriter>;
     // A2A JSON-RPC 핸들러(a2a_server)가 create_task/get_task 등 SqliteStore 메서드를 직접 호출한다
@@ -199,7 +225,7 @@ pub(crate) fn run_reindex(db_path: &Option<String>) {
         }
     };
     // 색인용 fts 토크나이저 + 벡터 임베더(semantic이면 재임베딩; model_id 키로 모델 교체 시 갱신).
-    let tok = build_index_tokenizer("reindex");
+    let (tok, backend) = build_index_tokenizer("reindex");
     let emb = build_embedder();
 
     let before = store.index_stats().unwrap_or((0, 0, 0, 0, 0));
@@ -228,6 +254,17 @@ pub(crate) fn run_reindex(db_path: &Option<String>) {
             eprintln!("[reindex] {sid} 벡터 재색인 경고: {err}");
         }
         ok += 1;
+    }
+    // 전 세션 재색인이 끝났을 때만 현재 정체성을 기록한다. 일부가 실패했는데 기록하면
+    // 옛 색인이 섞인 DB를 새 백엔드로 만든 것으로 오인하게 된다.
+    if ok == sessions.len() {
+        let identity = tunaround::store::index_identity::IndexIdentity::for_tokenizer(backend)
+            .with_embedder(emb.as_deref());
+        if let Err(e) = identity.check_and_record(&store, true) {
+            eprintln!("[reindex] 인덱스 정체성 기록 실패: {e}");
+        }
+    } else {
+        eprintln!("[reindex] 일부 세션 재색인 실패로 인덱스 정체성을 갱신하지 않습니다.");
     }
     let after = store.index_stats().unwrap_or((0, 0, 0, 0, 0));
     println!(
@@ -266,8 +303,10 @@ pub(crate) fn run_mcp_search(
             std::process::exit(1);
         }
     };
-    let tok = build_query_tokenizer("mcp-search");
+    let (tok, backend) = build_query_tokenizer("mcp-search");
     let emb = build_embedder();
+    let identity = tunaround::store::index_identity::IndexIdentity::for_tokenizer(backend)
+        .with_embedder(emb.as_deref());
     let store2 = match tunaround::store::sqlite::SqliteStore::open(&db_str) {
         Ok(s) => s,
         Err(e) => {
@@ -275,7 +314,8 @@ pub(crate) fn run_mcp_search(
             std::process::exit(1);
         }
     };
-    let retriever = tunaround::store::retriever::SqliteRetriever::new(store, tok, emb);
+    let retriever = tunaround::store::retriever::SqliteRetriever::new(store, tok, emb)
+        .with_index_identity(identity);
     let retriever_arc = std::sync::Arc::new(retriever)
         as std::sync::Arc<dyn tunaround::orchestrator::ContextRetriever>;
     let transcript_reader = tunaround::store::retriever::SqliteTranscriptReader::new(store2);
@@ -322,8 +362,8 @@ pub(crate) fn run_serve_mcp(
     let (retriever_arc, reader_arc, writer_arc, a2a_store_arc) =
         build_http_mcp_backends("serve-mcp", &db_str);
     // 인증 모드를 기동 로그에 1줄 남긴다(P1-④b, 감사문서 D절 §4): env가 조용히 토큰을 못 읽어도
-    // 기동 로그만 보면 무인증으로 뜬 걸 바로 알 수 있게(기존 warn_if_insecure_bind는 비-loopback
-    // 전용이라, loopback 무토큰처럼 "의도된" 무인증은 경고 없이 지나가는 점을 이 로그가 보완한다).
+    // 기동 로그만 보면 무인증으로 뜬 걸 바로 알 수 있게 한다(비-loopback 무토큰은 기동이
+    // 거부되므로, 무인증 표시는 loopback 전용 구성이라는 뜻이다).
     eprintln!(
         "[serve-mcp] 토큰 인증: {}",
         if serve_token.is_some() {
@@ -357,14 +397,26 @@ pub(crate) fn run_node(rt: &tokio::runtime::Runtime, a: crate::cli::NodeArgs) {
             std::process::exit(1);
         }
     };
-    let token = tunaround::config::resolve_node_token(cfg.token.as_deref());
+    // 토큰 해석 실패(@env 미설정 등)는 무인증 강등이 아니라 기동 중단이다.
+    let token = match tunaround::config::resolve_node_token(cfg.token.as_deref(), cfg.from_cwd) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[node] {e}");
+            std::process::exit(1);
+        }
+    };
 
     // 코어 URL 결정. core="self"면 이 프로세스가 브로커를 전용 스레드로 기동한다.
     let core_url = if cfg.core == "self" {
+        // listen 생략 시 기본은 loopback이다. LAN 공유는 listen을 명시하고 토큰을 설정해야 한다.
         let listen = cfg
             .listen
             .clone()
-            .unwrap_or_else(|| "0.0.0.0:8770".to_string());
+            .unwrap_or_else(|| "127.0.0.1:8770".to_string());
+        if let Err(e) = tunaround::mcp::validate_serve_security(&listen, token.as_deref()) {
+            eprintln!("[node] {e}");
+            std::process::exit(1);
+        }
         let db_str =
             tunaround::config::expand_home(cfg.db.as_deref().unwrap_or("~/.tunaround/broker.db"));
         // set-and-forget: 브로커 db 상위 디렉터리를 자동 생성(첫 실행 시 ~/.tunaround 없을 수 있음).
@@ -405,8 +457,8 @@ pub(crate) fn run_node(rt: &tokio::runtime::Runtime, a: crate::cli::NodeArgs) {
             });
         });
         eprintln!("[node] 브로커 기동(self) listen={listen} db={db_str}");
-        // 인증 모드 1줄(P1-④b): loopback 무토큰은 의도된 계약이라 warn_if_insecure_bind가 조용히
-        // 넘어가는데, 그 "조용함"이 오히려 헷갈릴 수 있어 기동 로그로 항상 명시한다.
+        // 인증 모드 1줄(P1-④b): loopback 무토큰은 의도된 계약이지만, 그 "조용함"이 오히려
+        // 헷갈릴 수 있어 기동 로그로 항상 명시한다.
         eprintln!(
             "[node] 토큰 인증: {}",
             if token.is_some() {
@@ -650,11 +702,15 @@ pub(crate) fn build_indexer(
     match db_path {
         Some(p) => match tunaround::store::sqlite::SqliteStore::open(p) {
             Ok(store) => {
-                let tok = build_index_tokenizer("tunaRound");
+                let (tok, backend) = build_index_tokenizer("tunaRound");
                 let emb_idx = build_embedder();
-                Some(Box::new(tunaround::store::indexer::SqliteIndexer::new(
-                    store, tok, emb_idx,
-                ))
+                let identity =
+                    tunaround::store::index_identity::IndexIdentity::for_tokenizer(backend)
+                        .with_embedder(emb_idx.as_deref());
+                Some(Box::new(
+                    tunaround::store::indexer::SqliteIndexer::new(store, tok, emb_idx)
+                        .with_index_identity(identity),
+                )
                     as Box<dyn tunaround::store::indexer::MessageIndexer>)
             }
             Err(e) => {
@@ -674,11 +730,15 @@ pub(crate) fn build_retriever(
     match db_path {
         Some(p) => match tunaround::store::sqlite::SqliteStore::open(p) {
             Ok(store) => {
-                let tok2 = build_query_tokenizer("tunaRound");
+                let (tok2, backend) = build_query_tokenizer("tunaRound");
                 let emb_ret = build_embedder();
-                Some(Box::new(tunaround::store::retriever::SqliteRetriever::new(
-                    store, tok2, emb_ret,
-                ))
+                let identity =
+                    tunaround::store::index_identity::IndexIdentity::for_tokenizer(backend)
+                        .with_embedder(emb_ret.as_deref());
+                Some(Box::new(
+                    tunaround::store::retriever::SqliteRetriever::new(store, tok2, emb_ret)
+                        .with_index_identity(identity),
+                )
                     as Box<dyn tunaround::orchestrator::ContextRetriever>)
             }
             Err(e) => {

@@ -2,6 +2,23 @@
 
 > 규율 #7. task 완료 시 체크. plan 전문은 docs/plans/.
 
+## 재개: 코드 리뷰 로드맵 구현 (2026-12-15, 브랜치 resume/roadmap-2026-12)
+
+> 5개월 정지 후 전체 코드 리뷰(보안 경계·데이터 손실 P0, 드리프트) 결과를 로드맵 1-8로 구현한 세션. push/PR은 전달 방식 결정 후 별도.
+
+- [x] 로드맵 1 드리프트: clippy 린트 1건 해소, cargo/frontend 호환 범위 업데이트, Actions SHA 핀 최신화(dependabot #170·#172·#173 동등), THIRD-PARTY-NOTICES 재생성. 메이저 5건(lindera 7·rusqlite 0.44·reqwest 0.13·rmcp 3·kiwi-rs calver)은 의도적 마이그레이션 백로그로 보류
+- [x] 로드맵 2 보안 경계 P0: 대시보드 읽기 인증(HttpOnly 쿠키 로그인), Host/Origin 검증, 비-loopback 무토큰 하드 거부, 기본 listen loopback화, 토큰 해석 실패 시 기동 중단
+- [x] 로드맵 3 데이터 손실 P0: 기본 세션 전량 교체 방지(seed+가드 저장), 내용 변경 시 validity·요약·벡터 무효화, FTS 실패 시 벡터 색인 중단. 재현 테스트 선행
+- [x] 로드맵 5 실행 안전성: 취소/lease 상실 kill 전파, 총시간·출력 상한, opencode read-only 거부, env allowlist, 토큰 argv 제거, 완료 보고 영속화
+- [x] 로드맵 6 상태기계: lease fencing token(스키마 v12), 만료 sweep 주기화+이벤트, 토론 liveness 표식과 게이트 표식 종료 감지
+- [x] 로드맵 7 검색 정체성: 토크나이저·FTS 형식·임베딩 identity를 DB에 기록, 불일치 시 경고와 재색인 유도. cosine 하한은 실코퍼스 지표 없이 변경하지 않음
+- [x] 로드맵 8 부채: cwd 설정 신뢰 게이트, deny_unknown_fields, 빈/placeholder 토큰 거부, AGENTS.md 현행화, 잔여 리스크 목록 문서화(docs/reference/residual-risks.md)
+- [x] 문서: README 신뢰 경계, CHANGELOG Unreleased, 온보딩·a2a-usage·문서 색인, 설정 예시 현행화
+- [ ] 로드맵 4 v0.6.1 릴리스: 도그푸딩 후 승인받아 태그 발행(이번 세션은 준비까지). mac 정렬은 바이너리 먼저, 훅 다음 순서 유지
+- [ ] #151 오너 결정 2건: mac KIWI_RS_VERSION=v0.22.2 지속 배선 위치(env vs 소스핀), 소스핀 시 재빌드·재배포 시점. 결정 전에는 lindera 폴백이 mac 기본 경로이며, 인덱스 정체성 기록이 백엔드 불일치를 경고로 드러냄
+- [ ] dependabot PR #170·#172·#173: 이번 브랜치가 동등 업데이트를 포함하므로 머지 후 닫거나, 브랜치 PR에 흡수됐음을 코멘트하고 닫기
+- [ ] 트리거 대기(변경 없음): C-④a wedge 로그 첫 발화 시 keyset 커서, 좌석 수신함 Stage 2, C-① 실행 정책 타입화
+
 ## 세션32: #138 리팩토링 트랙 완주(A 전량+B 4모듈 전량) + v0.6.0 릴리스·배포 (2026-07-19)
 
 > 사용자 지시 "B는 모두 완료하고 릴리즈". 구현=PR #141 확립 레시피(순수 이동·정규화 diff 등가·적대 검증), 잔여 3모듈은 워크플로 병렬(sonnet 실무자 worktree → Fable 적대 검증 독립 재실행).

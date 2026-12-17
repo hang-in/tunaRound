@@ -1,5 +1,5 @@
 // 총괄(dispatcher) 결과 인박스: 내가 던진 task가 완료/실패하면 그 결과를 알린다(책임의 이전 = 결과 push).
-// 브로커의 /dashboard/events SSE(무인증)를 구독해 fromAgent==dispatcher인 terminal 이벤트만 골라 stdout에
+// 브로커의 /dashboard/events SSE를 구독해(토큰 코어에서는 Bearer 인증) fromAgent==dispatcher인 terminal 이벤트만 골라 stdout에
 // 한 줄로 낸다. 총괄 세션이 이 프로세스를 Monitor로 감싸면 "던지고 자리 떠도 결과가 깨우는" 구조가 된다.
 
 use std::collections::{HashSet, VecDeque};
@@ -426,10 +426,16 @@ async fn run_once(
     connected_at: &mut Option<tokio::time::Instant>,
     progressed: &mut bool,
     session_marker: Option<&std::path::Path>,
+    token: Option<&str>,
 ) -> RunEnd {
     use futures_util::StreamExt;
     use std::io::Write;
-    let resp = match client.get(url).send().await {
+    // 토큰이 설정된 코어에서는 /dashboard/events가 인증 게이트 안이라 Bearer를 붙인다.
+    let mut req = client.get(url);
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => return RunEnd::Disconnected(format!("SSE 접속 실패({url}): {e}")),
     };
@@ -535,6 +541,7 @@ pub async fn run(
     digest_secs: u64,
     since_override: Option<&str>,
     session_marker: Option<std::path::PathBuf>,
+    token: Option<String>,
 ) -> Result<(), String> {
     // connect timeout만 둔다(SSE 바디는 무한정 열려 있어야 하므로 전체 요청 timeout은 두지 않는다).
     // TCP는 붙었는데 응답이 없는 상황(방화벽 drop)에서 send가 무한 대기하는 것을 막는다.
@@ -608,6 +615,7 @@ pub async fn run(
             &mut connected_at,
             &mut progressed,
             session_marker.as_deref(),
+            token.as_deref(),
         )
         .await;
         // 모든 단절 경로(접속 실패·비2xx·스트림 종료·청크 오류·마커 종료)에서 pending을 먼저
@@ -1144,6 +1152,7 @@ mod tests {
             &mut connected_at,
             &mut progressed,
             None, // 세션 마커 미지정(이슈 #118 무관 경로 검증).
+            None, // 토큰 미지정(무토큰 코어 경로 검증).
         )
         .await;
 

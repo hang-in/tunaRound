@@ -310,9 +310,12 @@ pub struct PollArgs {
 #[cfg(feature = "worker")]
 #[derive(Args, Debug)]
 pub struct WatchResultsArgs {
-    /// 코어 베이스 URL(예: http://127.0.0.1:8770). `/dashboard/events` SSE를 무인증으로 구독한다.
+    /// 코어 베이스 URL(예: http://127.0.0.1:8770). `/dashboard/events` SSE를 구독한다.
     #[arg(long)]
     pub core: String,
+    /// bearer 토큰(생략 시 TUNA_BROKER_TOKEN env, 그다음 ~/.tunaround/config 폴백).
+    #[arg(long)]
+    pub token: Option<String>,
     /// 관측할 dispatcher id(이 값이 fromAgent인 task의 완료/실패만 알림). 대시보드 goal은 `dashboard`.
     /// 생략/빈 값이면 모든 완료를 관측한다.
     #[arg(long, default_value = "dashboard")]
@@ -466,6 +469,9 @@ pub enum TaskAction {
         /// 보고하는 agent id(claim한 agent와 동일해야 함).
         #[arg(long)]
         agent: Option<String>,
+        /// claim 응답이 발급한 lease fencing token(재claim 뒤 이전 실행의 보고 차단).
+        #[arg(long)]
+        claim_generation: Option<i64>,
     },
     /// task를 실패 보고한다(처리 불가 사유 명시).
     Fail {
@@ -476,6 +482,9 @@ pub enum TaskAction {
         /// 보고하는 agent id.
         #[arg(long)]
         agent: Option<String>,
+        /// claim 응답이 발급한 lease fencing token(complete와 동일).
+        #[arg(long)]
+        claim_generation: Option<i64>,
     },
     /// 잘못 보냈거나 더 필요 없는 열린 task를 취소한다(-> canceled). 이미 종료된 task는 거부된다.
     Cancel {

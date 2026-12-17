@@ -142,12 +142,14 @@ fn parse_open_tasks_prefers_json_prefix_over_string_blocks() {
     let dtos = vec![
         PollTaskDto {
             id: id1.clone(),
+            from_agent: "win-claude".into(),
             state: "submitted".into(),
             context_id: Some("projA".into()),
             msg: "리뷰\n\n부탁".into(), // 개행 포함 - JSON 경로라 무손실.
         },
         PollTaskDto {
             id: id2.clone(),
+            from_agent: "win-claude".into(),
             state: "working".into(),
             context_id: None,
             msg: "진행".into(),
@@ -189,12 +191,14 @@ fn parse_open_tasks_json_path_rejects_non_hex32_id() {
     let dtos = vec![
         PollTaskDto {
             id: good_id.clone(),
+            from_agent: "win-claude".into(),
             state: "submitted".into(),
             context_id: None,
             msg: "정상".into(),
         },
         PollTaskDto {
             id: "; rm -rf / #".into(), // hex32 아님(길이·문자 모두 불일치).
+            from_agent: "win-claude".into(),
             state: "submitted".into(),
             context_id: None,
             msg: "위험".into(),
@@ -237,6 +241,7 @@ fn old_worker_header_scan_ignores_json_prefix() {
     let dtos = vec![
         PollTaskDto {
             id: id1.clone(),
+            from_agent: "win-claude".into(),
             // msg에 개행+가짜 헤더 유사 문자열을 넣어도 JSON 이스케이프로 거짓 헤더가 안 생겨야 한다.
             state: "submitted".into(),
             context_id: None,
@@ -244,6 +249,7 @@ fn old_worker_header_scan_ignores_json_prefix() {
         },
         PollTaskDto {
             id: id2.clone(),
+            from_agent: "win-claude".into(),
             state: "working".into(),
             context_id: None,
             msg: "둘째".into(),
@@ -946,4 +952,53 @@ mod run_one_pass_integration {
             "다른 워커 소유 상태가 그대로 유지돼야 함(이 워커가 건드리면 안 됨)"
         );
     }
+}
+
+#[test]
+fn ownership_loss_detection_from_get_task_text() {
+    // get_task 응답에서 state를 뽑아 취소/소유권 상실 여부를 판정한다.
+    assert_eq!(
+        task_state_from_get_text("[abc] state=working runner=claude"),
+        Some("working")
+    );
+    assert_eq!(
+        task_state_from_get_text("[abc] state=canceled"),
+        Some("canceled")
+    );
+    assert_eq!(task_state_from_get_text("task 없음: task_id=x"), None);
+    for lost in ["submitted", "completed", "failed", "canceled"] {
+        assert!(ownership_lost_state(lost), "{lost}는 소유권 상실");
+    }
+    for kept in ["working", "input_required"] {
+        assert!(!ownership_lost_state(kept), "{kept}는 실행 유효");
+    }
+}
+
+#[test]
+fn lease_lost_error_only_for_definitive_rejection() {
+    // 서버의 전이 불가 거부만 확정 상실이고, 전송 오류는 일시 오류로 러너를 죽이지 않는다.
+    assert!(is_lease_lost_error(
+        "lease 연장 실패: lease 연장 불가: task_id=x (working 아님 또는 claimed_by 불일치)"
+    ));
+    assert!(!is_lease_lost_error(
+        "tools/call(extend_task_lease) 요청 실패: connection refused"
+    ));
+}
+
+#[test]
+fn prompt_with_sender_marks_unverified_from_agent() {
+    let p = prompt_with_sender("win-claude", "리뷰 부탁");
+    assert!(p.contains("from_agent=win-claude"), "{p}");
+    assert!(p.contains("검증되지 않음"), "자기신고 명시: {p}");
+    assert!(p.ends_with("리뷰 부탁"), "{p}");
+    // 구 브로커(발신자 없음)는 본문 그대로.
+    assert_eq!(prompt_with_sender("", "본문"), "본문");
+}
+
+#[test]
+fn parse_open_tasks_carries_from_agent_both_paths() {
+    let id = "a".repeat(32);
+    let text = format!("[{id}] from=win-claude state=submitted msg=리뷰 부탁");
+    let tasks = parse_open_tasks(&text);
+    assert_eq!(tasks[0].from_agent, "win-claude");
 }

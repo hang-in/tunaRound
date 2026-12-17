@@ -1,6 +1,38 @@
 // A2A 워커/수신 데몬의 폴링 루프: 로스터 등록·heartbeat·lease 연장·claim-run-complete 순환.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// get_task 응답 텍스트("[<id>] state=<state> ...")에서 state 토큰을 뽑는다(순수 함수).
+pub(super) fn task_state_from_get_text(text: &str) -> Option<&str> {
+    let rest = text.split("state=").nth(1)?;
+    rest.split_whitespace().next()
+}
+
+/// 실행 중 task가 이 상태가 되면 이 워커의 소유권이 떠난 것이다: terminal(취소·실패·완료
+/// 마감됨)이거나 submitted(lease 만료 requeue)로 되돌아간 경우. working/input_required는
+/// 아직 우리 실행이 유효하다.
+pub(super) fn ownership_lost_state(state: &str) -> bool {
+    matches!(state, "submitted" | "completed" | "failed" | "canceled")
+}
+
+/// 러너 프롬프트에 발신자 표기를 붙인다(순수 함수). from_agent는 자기신고 값이라
+/// 검증된 신원이 아님을 함께 적어, 수신 에이전트가 출처를 판정할 재료로 쓰게 한다.
+/// 구 브로커 응답이라 발신자가 비어 있으면 본문만 그대로 쓴다.
+pub(super) fn prompt_with_sender(from_agent: &str, msg: &str) -> String {
+    if from_agent.is_empty() {
+        msg.to_string()
+    } else {
+        format!("[발신] from_agent={from_agent} (자기신고 값, 검증되지 않음)\n\n{msg}")
+    }
+}
+
+/// lease 연장 에러가 확정적 소유권 상실인지 판정한다(순수 함수). 서버가 전이 불가로
+/// 거부한 경우만 true이고, 네트워크 등 일시 오류는 false라 러너를 죽이지 않는다
+/// (다음 연장 틱에 재시도, lease 30분에 5분 주기라 여유가 있다).
+pub(super) fn is_lease_lost_error(err: &str) -> bool {
+    err.contains("lease 연장 불가")
+}
 
 /// 러너 실행 중 lease를 연장하는 주기(초). 한 사이클을 걸러도(연장 실패·지연) 2*주기가
 /// STUCK_WORKING_SECS(15분)를 넘지 않아야 거짓 stuck 표시가 안 뜬다(5분*2=10분<15분). 브로커
@@ -385,6 +417,46 @@ pub async fn run_poll_loop(
     }
 }
 
+/// 로컬에 영속된 complete 보고를 재보고한다(워커 재기동·이전 보고 실패 복구).
+/// 성공하거나 확정적 전이 불가면 파일을 지우고, 일시 오류면 남겨 다음 패스에 다시 시도한다.
+async fn flush_pending_reports(client: &McpHttpClient) {
+    let Some(dir) = super::pending::pending_dir() else {
+        return;
+    };
+    for report in super::pending::load_pending(&dir) {
+        match client
+            .complete_task(
+                &report.task_id,
+                &report.result,
+                Some(&report.agent),
+                report.claim_generation,
+            )
+            .await
+        {
+            Ok(_) => {
+                eprintln!(
+                    "[work] task {} pending complete 재보고 완료",
+                    report.task_id
+                );
+                super::pending::remove_pending(&dir, &report.task_id);
+            }
+            Err(e) if super::pending::is_definitive_report_error(&e) => {
+                eprintln!(
+                    "[work] task {} pending complete 확정 종료로 폐기: {e}",
+                    report.task_id
+                );
+                super::pending::remove_pending(&dir, &report.task_id);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[work] task {} pending complete 재보고 실패(다음 패스 재시도): {e}",
+                    report.task_id
+                );
+            }
+        }
+    }
+}
+
 /// 한 패스(poll -> submitted task들 순회 claim/run/complete)를 수행한다. 항상 정상 반환(에러는 로그만).
 #[allow(clippy::too_many_arguments)]
 async fn run_one_pass(
@@ -397,6 +469,8 @@ async fn run_one_pass(
     context_map: &std::collections::HashMap<String, String>,
     mode: crate::runner::RunMode,
 ) {
+    // 이전 패스·재기동 전 실행의 미보고 결과를 먼저 재보고한다(재실행 방지).
+    flush_pending_reports(client).await;
     let poll_text = match client.poll_tasks(agent).await {
         Ok(t) => t,
         Err(e) => {
@@ -408,13 +482,18 @@ async fn run_one_pass(
     let tasks = parse_open_tasks(&poll_text);
     for t in tasks.iter().filter(|t| t.state == "submitted") {
         eprintln!("[work] task {} claim 시도", t.id);
-        if let Err(e) = client
+        // claim 응답의 fencing token을 보관해 extend/complete/fail에 돌려준다.
+        // 구 브로커 응답에는 없어 None(기존 claimed_by 가드만으로 동작).
+        let claim_generation = match client
             .claim_task(&t.id, Some(agent), Some(runner_name))
             .await
         {
-            eprintln!("[work] task {} claim 실패: {e}", t.id);
-            continue;
-        }
+            Ok(resp) => crate::mcp_client::parse_claim_generation(&resp),
+            Err(e) => {
+                eprintln!("[work] task {} claim 실패: {e}", t.id);
+                continue;
+            }
+        };
 
         // 프로젝트 라우팅: task의 context_id가 --context-map에 있으면 그 project-path로 실행하고,
         // 없으면 기본 --project-path로 폴백한다. 데몬 하나가 여러 프로젝트를 배분할 수 있다.
@@ -428,12 +507,16 @@ async fn run_one_pass(
         {
             eprintln!("[work] task {} context={cid} -> project-path {p}", t.id);
         }
+        // 취소 전파 신호: 아래 keepalive 루프가 lease 상실·task 취소를 감지하면 세우고,
+        // 러너 watchdog가 프로세스 그룹을 kill한다(취소된 작업이 계속 도는 것 방지).
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let input = RunInput {
-            prompt: t.msg.clone(),
+            prompt: prompt_with_sender(&t.from_agent, &t.msg),
             model: model.clone(),
             project_path: resolved_project,
             mode,
             pull: false,
+            cancel: Some(cancel_flag.clone()),
         };
         // 러너는 sync이고 일부(OpenAiChatRunner)는 내부에서 reqwest::blocking을 쓴다. tokio의
         // spawn_blocking 스레드는 Handle::current()가 살아 있어 reqwest::blocking이 "런타임 안에서
@@ -472,15 +555,42 @@ async fn run_one_pass(
                         if let Err(e) = client.heartbeat(agent).await {
                             eprintln!("[work] task {} 러너 실행 중 heartbeat 실패(무시): {e}", t.id);
                         }
+                        // 취소·소유권 상실 감지: task가 terminal이 됐거나 requeue(submitted)면
+                        // 러너를 kill한다. 조회 실패(일시 오류)는 무시하고 다음 틱에 재판정한다.
+                        if !cancel_flag.load(Ordering::SeqCst) {
+                            match client.get_task(&t.id, None).await {
+                                Ok(text) => {
+                                    if let Some(state) = task_state_from_get_text(&text)
+                                        && ownership_lost_state(state)
+                                    {
+                                        eprintln!(
+                                            "[work] task {} 상태가 {state}로 바뀌어 러너를 종료합니다(취소/소유권 상실 전파)",
+                                            t.id
+                                        );
+                                        cancel_flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[work] task {} 상태 확인 실패(무시): {e}", t.id);
+                                }
+                            }
+                        }
                         // lease 연장은 LEASE_KEEPALIVE_SECS마다(=heartbeat ticks_per_lease틱마다). 상한
                         // 도달 후에는 연장을 멈춰, 진행 신호 없이 무한 대기하는 고착 러너가 lease로 영원히
                         // 살아남지 못하게 한다(이후 lease 만료 → expire_stale_claims가 requeue/fail).
                         if ticks.is_multiple_of(ticks_per_lease) && extensions < MAX_LEASE_EXTENSIONS {
                             extensions += 1;
-                            // 연장 실패(이미 requeue/재claim/종료) = 이 워커의 소유권 상실. 로그만 남기고
-                            // 계속 진행한다(러너 결과는 complete 시 first-completer-wins 가드가 거른다).
-                            if let Err(e) = client.extend_lease(&t.id, agent).await {
+                            // 연장 실패 중 확정적 소유권 상실(재claim/종료)이면 러너를 kill한다.
+                            // 일시 오류는 로그만 남기고 계속 진행한다(다음 틱 재시도).
+                            if let Err(e) = client.extend_lease(&t.id, agent, claim_generation).await {
                                 eprintln!("[work] task {} lease 연장 실패: {e}", t.id);
+                                if is_lease_lost_error(&e) {
+                                    eprintln!(
+                                        "[work] task {} lease 소유권 상실 확정 - 러너를 종료합니다",
+                                        t.id
+                                    );
+                                    cancel_flag.store(true, Ordering::SeqCst);
+                                }
                             } else if extensions == MAX_LEASE_EXTENSIONS {
                                 eprintln!(
                                     "[work] task {} lease 연장 상한 도달 - 이후 연장 중단(고착 시 requeue/fail로 회수)",
@@ -492,24 +602,72 @@ async fn run_one_pass(
                 }
             }
         };
+        // 취소 전파로 죽인 실행은 보고하지 않는다: 소유권이 이미 떠났고(취소/재claim/종료),
+        // complete/fail을 보내도 가드에 막히거나 남의 실행을 건드릴 수 있다.
+        if cancel_flag.load(Ordering::SeqCst) {
+            eprintln!(
+                "[work] task {} 취소/소유권 상실로 실행 중단 - 결과 보고 생략",
+                t.id
+            );
+            continue;
+        }
         // 성공 -> complete_task(결과 artifact, state=completed). 실패 -> fail_task(사유, state=failed).
         // 실패를 completed로 위장하지 않아 dispatcher가 성패를 구분하고 재시도를 판단할 수 있다.
         match run_result {
-            Ok(Ok(out)) => match client.complete_task(&t.id, &out.content, Some(agent)).await {
-                Ok(_) => eprintln!("[work] task {} complete 완료", t.id),
-                Err(e) => eprintln!("[work] task {} complete 실패: {e}", t.id),
-            },
+            Ok(Ok(out)) => {
+                // 보고 전에 결과를 로컬에 영속한다. 보고가 실패하거나 워커가 죽어도
+                // 다음 패스 flush가 재보고하므로 결과 유실 -> 재실행이 되지 않는다.
+                let pending_dir = super::pending::pending_dir();
+                if let Some(dir) = &pending_dir {
+                    let report = super::pending::PendingReport {
+                        task_id: t.id.clone(),
+                        agent: agent.to_string(),
+                        claim_generation,
+                        result: out.content.clone(),
+                    };
+                    if let Err(e) = super::pending::save_pending(dir, &report) {
+                        eprintln!("[work] task {} pending 저장 실패(보고는 계속): {e}", t.id);
+                    }
+                }
+                match client
+                    .complete_task(&t.id, &out.content, Some(agent), claim_generation)
+                    .await
+                {
+                    Ok(_) => {
+                        eprintln!("[work] task {} complete 완료", t.id);
+                        if let Some(dir) = &pending_dir {
+                            super::pending::remove_pending(dir, &t.id);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[work] task {} complete 실패: {e}", t.id);
+                        if super::pending::is_definitive_report_error(&e)
+                            && let Some(dir) = &pending_dir
+                        {
+                            super::pending::remove_pending(dir, &t.id);
+                        }
+                    }
+                }
+            }
             Ok(Err(e)) => {
                 eprintln!("[work] task {} 러너 실패: {e:?}", t.id);
                 let reason = format!("러너 실행 실패: {e:?}");
-                if let Err(fe) = client.fail_task(&t.id, &reason, Some(agent)).await {
+                if let Err(fe) = client
+                    .fail_task(&t.id, &reason, Some(agent), claim_generation)
+                    .await
+                {
                     eprintln!("[work] task {} fail 처리 실패: {fe}", t.id);
                 }
             }
             Err(_canceled) => {
                 eprintln!("[work] task {} 러너 스레드 취소(결과 유실)", t.id);
                 if let Err(fe) = client
-                    .fail_task(&t.id, "러너 스레드 취소(결과 유실)", Some(agent))
+                    .fail_task(
+                        &t.id,
+                        "러너 스레드 취소(결과 유실)",
+                        Some(agent),
+                        claim_generation,
+                    )
                     .await
                 {
                     eprintln!("[work] task {} fail 처리 실패: {fe}", t.id);

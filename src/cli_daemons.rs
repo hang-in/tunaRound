@@ -190,12 +190,30 @@ pub fn poll(rt: &tokio::runtime::Runtime, a: PollArgs) {
 /// watch-results <...>: 총괄이 던진 task의 완료/실패를 브로커 SSE로 받아 stdout으로 알린다(worker 피처).
 pub fn watch_results(rt: &tokio::runtime::Runtime, a: WatchResultsArgs) {
     let session_marker = a.session_marker.as_deref().map(std::path::PathBuf::from);
+    // 토큰은 --token > TUNA_BROKER_TOKEN env > ~/.tunaround/config(dotenv) 순으로 해석한다.
+    // 토큰 코어에서는 /dashboard/events가 인증 게이트 안이라, 기존 훅이 읽는 config 파일까지
+    // 폴백해야 무변경 운용이 유지된다(node/doctor의 @env 폴백과 같은 계약).
+    let token = a
+        .token
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            std::env::var(ENV_BROKER_TOKEN)
+                .ok()
+                .filter(|t| !t.is_empty())
+        })
+        .or_else(|| {
+            std::fs::read_to_string(tunaround::config::expand_home("~/.tunaround/config"))
+                .ok()
+                .and_then(|c| tunaround::config::parse_dotenv_var(&c, ENV_BROKER_TOKEN))
+        });
     let result = rt.block_on(tunaround::watch_results::run(
         &a.core,
         &a.dispatcher,
         a.digest,
         a.since.as_deref(),
         session_marker,
+        token,
     ));
     if let Err(e) = result {
         eprintln!("[watch-results] 오류: {e}");
@@ -467,19 +485,23 @@ pub fn task_cli(rt: &tokio::runtime::Runtime, a: TaskArgs) {
                 task_id,
                 result,
                 agent,
+                claim_generation,
             } => {
                 let text = arg_or_stdin(result)?;
                 client
-                    .complete_task(task_id, &text, agent.as_deref())
+                    .complete_task(task_id, &text, agent.as_deref(), *claim_generation)
                     .await?
             }
             TaskAction::Fail {
                 task_id,
                 reason,
                 agent,
+                claim_generation,
             } => {
                 let text = arg_or_stdin(reason)?;
-                client.fail_task(task_id, &text, agent.as_deref()).await?
+                client
+                    .fail_task(task_id, &text, agent.as_deref(), *claim_generation)
+                    .await?
             }
             TaskAction::Cancel { task_id, reason } => {
                 client.cancel_task(task_id, reason.as_deref()).await?

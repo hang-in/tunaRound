@@ -26,6 +26,7 @@
 | [소스 빌드와 개발 실행](development/source-run.md) | 피처 조합, 대시보드 빌드, 테스트와 디버깅 |
 | [개발 규칙](reference/development-guidelines.md) | 변경 범위, 설계 경계, 테스트, 커밋 규칙 |
 | [버전과 릴리스 정책](reference/versioning.md) | 버전 번호, CHANGELOG, 릴리스 절차 |
+| [잔여 리스크](reference/residual-risks.md) | 수용된 리스크와 후속 과제 목록 |
 | [CHANGELOG](../CHANGELOG.md) | 사용자에게 영향을 주는 버전별 변경 내역 |
 | [v1 설계 기록](design/tunaRound-v1-design_2026-06-29.md) | 프로젝트가 사람 주도 2-에이전트 토론 도구로 시작한 배경 |
 

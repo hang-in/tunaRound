@@ -11,6 +11,7 @@ use crate::runner::{RunInput, Runner};
 // 그대로 보존한다(외부 참조: cli_daemons.rs·cli_run.rs·codex_relay.rs·watch_results.rs).
 mod guard;
 mod parsing;
+mod pending;
 mod run_loop;
 
 pub use guard::{
@@ -38,6 +39,10 @@ use parsing::find_header_starts;
 use run_loop::format_task_notification;
 #[cfg(test)]
 use run_loop::substitute_task_placeholders;
+#[cfg(test)]
+use run_loop::{
+    is_lease_lost_error, ownership_lost_state, prompt_with_sender, task_state_from_get_text,
+};
 
 #[cfg(test)]
 mod tests;
